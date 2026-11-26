@@ -8,6 +8,7 @@ import LoginScene from './LoginScene.js';
 import CharacterScene from './CharacterScene.js';
 import ProfileScene from './ProfileScene.js';
 import WorldScene from './WorldScene.js';
+import TownGuideScene from './TownGuideScene.js';
 import RoomScene from './RoomScene.js';
 import GameScene from './GameScene.js';
 
@@ -49,8 +50,10 @@ const config = {
   // ProfileScene is the default landing page after login/character
   // creation, and is also launched on top of a paused WorldScene for the
   // in-world "My Profile" / viewing-another-player flows (Phase 16).
+  // TownGuideScene is the town square's screen-space HUD (title card, mini
+  // map, hint bar), launched by WorldScene and slept/woken alongside it.
   // RoomScene is launched programmatically when a player walks through a door.
-  scene: [LoginScene, CharacterScene, ProfileScene, WorldScene, RoomScene, GameScene]
+  scene: [LoginScene, CharacterScene, ProfileScene, WorldScene, TownGuideScene, RoomScene, GameScene]
 };
 
 // Boot the game. Phaser attaches the canvas to `config.parent`.
