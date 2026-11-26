@@ -18,8 +18,12 @@ import { buildSharingFieldsHTML, refreshSharingFields, readSharingFields, wireSh
 import { apiUrl, wsUrl } from './serverUrl.js';
 import {
   WORLD_W, WORLD_H, CITY_W, CITY_H, CITY_X0, CITY_Y0,
-  HUB_BOUNDS, PLOTS, SPAWN_POINT, STREET_PROPS,
+  HUB_BOUNDS, PLOTS, SPAWN_POINT,
 } from '../shared/townSquareLayout.js';
+import {
+  createTownArt, animateTownArt, createDragonPlayground,
+  portalArt, phaserText, css, depthAt, ART,
+} from './townSquareArt.js';
 
 // ── World Layout Constants ─────────────────────────────────────────────────────
 // WORLD_W/WORLD_H (the full canvas, including the non-walkable backdrop band)
@@ -29,7 +33,9 @@ import {
 const SPEED          = 160;
 const PORTAL_RADIUS  = 42;   // trigger distance for entering an active portal
 const CLAIM_RADIUS   = 90;   // trigger distance for showing the claim hint
-const FOUNTAIN_RADIUS = 130; // trigger distance for the fountain's idea-prompt hint
+const FOUNTAIN_RADIUS = 170; // trigger distance for the idea-prompt hint (old "fountain" names kept)
+// The idea hint now lives at the dragon playground (its collider centre)
+const IDEA_SPOT = { x: HUB_BOUNDS.cx, y: HUB_BOUNDS.cy + 9 };
 
 const SERVER_URL = wsUrl();
 
@@ -61,6 +67,10 @@ export default class WorldScene extends Phaser.Scene {
     this._sessionEndingInterval = null;
     this._fountainOverlayEl   = null;
     this._fountainOverlayOpen = false;
+    // Town art redesign — [{ p: plot, name }] read by TownGuideScene's map,
+    // and the current key-hint text shown in its bottom bar.
+    this.portals = [];
+    this.guideAction = '';
   }
 
   init(data) {
@@ -79,14 +89,13 @@ export default class WorldScene extends Phaser.Scene {
   preload() {}
 
   create() {
-    this._createBackdrop();
-    this._createSkylineBuildings();
-    this._createBackdropClouds();
-    this._createMoonAndStars();
-    this._createCityGround();
-    this._createStreetsAndPlots();
+    // Scenery (sky, island rim, roads, traffic, garden, plots, buildings,
+    // lamps) — see townSquareArt.js. The dragon playground comes after the
+    // player because its collider needs this.player.
+    createTownArt(this);
     this._createPlayer();
-    this._createGarden();
+    createDragonPlayground(this);
+    this._createIdeaHint();
     this._createSignOutButton();
     this._createProfileButton();
     this._createPlayersOnlineSidebar();
@@ -97,11 +106,21 @@ export default class WorldScene extends Phaser.Scene {
     // Fetch portal slots from server and draw portals
     this._fetchAndDrawPortals();
 
+    // Screen-space title card / mini-map / hint bar — follows this scene's
+    // visibility so it never shows over rooms, mini-games or the profile.
+    this.scene.launch('TownGuideScene');
+    this.events.on('sleep',  () => this.scene.sleep('TownGuideScene'));
+    this.events.on('wake',   () => this.scene.wake('TownGuideScene'));
+    this.events.on('pause',  () => this.scene.sleep('TownGuideScene'));
+    this.events.on('resume', () => this.scene.wake('TownGuideScene'));
+
     this._unsubscribeSession = onSessionChange(session => {
       if (!session.uid) this.scene.start('LoginScene');
     });
 
     this.events.once('shutdown', () => {
+      this.scene.stop('TownGuideScene');
+      this.scale.off('resize', this._resizeView, this);
       this._destroyClaimOverlay();
       this._destroySignOutButton();
       this._destroyProfileButton();
@@ -171,6 +190,7 @@ export default class WorldScene extends Phaser.Scene {
     this._claimHints.clear();
     this._updateHints.clear();
     this.doorZones = [];
+    this.portals = [];
 
     for (const slot of this._activeSlots) {
       const { objects, countText, claimHint, updateHint } = this._drawPortal(slot);
@@ -179,11 +199,17 @@ export default class WorldScene extends Phaser.Scene {
       if (claimHint)  this._claimHints.set(slot.key, claimHint);
       if (updateHint) this._updateHints.set(slot.key, updateHint);
       this.doorZones.push({ ...slot, triggered: false });
+      const plot = PLOTS.find(p => p.key === slot.key);
+      if (plot) this.portals.push({ p: plot, name: slot.fileName ? (slot.roomName ?? slot.key) : '' });
     }
+    this.events.emit('map-change');
 
     this._fetchingPortals = false;
   }
 
+  // Portal art from townSquareArt.js: a sunken well at pavement level, a
+  // spinning ring squashed to the ¾ view, and floating sparks (active only).
+  // Active = plot colour, faster spin; empty = grey, slow spin, "???".
   _drawPortal(slot) {
     const { key, x, y, color, roomName, fileName, uid } = slot;
     const isActive  = !!fileName;
@@ -191,85 +217,43 @@ export default class WorldScene extends Phaser.Scene {
     // a room has been through /admin/link-owner or approved while signed in,
     // so unlinked/legacy slots (uid: null) are never locked.
     const isLocked  = isActive && !!uid && uid !== this.playerUid;
-    const drawColor = isActive ? color : 0x555566;
-    const coreAlpha = isActive ? 0.55 : 0.2;
-    const ringAlpha = isActive ? 0.85 : 0.35;
-    const glowAlpha = isActive ? 0.14 : 0.05;
     const objects   = [];
     const track     = obj => { objects.push(obj); return obj; };
+    const z         = depthAt(y);
 
-    const container = track(this.add.container(x, y).setDepth(7));
-    const gfx = this.add.graphics();
-
-    gfx.fillStyle(drawColor, glowAlpha * 0.5);
-    gfx.fillCircle(0, 0, 74);
-    gfx.fillStyle(drawColor, glowAlpha);
-    gfx.fillCircle(0, 0, 58);
-
-    gfx.lineStyle(3, drawColor, ringAlpha);
-    gfx.strokeCircle(0, 0, 46);
-    gfx.lineStyle(1.5, drawColor, ringAlpha * 0.5);
-    gfx.strokeCircle(0, 0, 36);
-
-    gfx.fillStyle(drawColor, coreAlpha);
-    gfx.fillCircle(0, 0, 22);
-    gfx.fillStyle(0xFFFFFF, isActive ? 0.4 : 0.1);
-    gfx.fillCircle(0, 0, 12);
-    gfx.fillStyle(0xFFFFFF, isActive ? 0.85 : 0.2);
-    gfx.fillCircle(0, 0, 5);
-
-    container.add(gfx);
-
-    const outerRing = this.add.container(0, 0);
-    const og = this.add.graphics();
-    for (let i = 0; i < 8; i++) {
-      const a = (i / 8) * Math.PI * 2;
-      og.fillStyle(drawColor, isActive ? 0.9 : 0.3);
-      og.fillCircle(Math.cos(a) * 52, Math.sin(a) * 52, 4.5);
-    }
-    outerRing.add(og);
-    container.add(outerRing);
-    this.tweens.add({ targets: outerRing, angle: 360, duration: isActive ? 4500 : 8000, repeat: -1, ease: 'Linear' });
-
-    const innerRing = this.add.container(0, 0);
-    const ig = this.add.graphics();
-    for (let i = 0; i < 5; i++) {
-      const a = (i / 5) * Math.PI * 2;
-      ig.fillStyle(0xFFFFFF, isActive ? 0.75 : 0.2);
-      ig.fillCircle(Math.cos(a) * 32, Math.sin(a) * 32, 3);
-    }
-    innerRing.add(ig);
-    container.add(innerRing);
-    this.tweens.add({ targets: innerRing, angle: -360, duration: isActive ? 2800 : 5000, repeat: -1, ease: 'Linear' });
-
+    const art = portalArt(this, isActive ? css(color) : ART.empty, isActive);
+    track(this.add.image(x, y, art.well).setDepth(-9));
+    const ring = this.add.image(0, 0, art.ring);
+    track(this.add.container(x, y - 2, [ring]).setScale(1, 0.5).setDepth(-8));
     this.tweens.add({
-      targets: container, scaleX: 1.1, scaleY: 1.1,
-      duration: isActive ? 1800 : 3000, yoyo: true, repeat: -1, ease: 'Sine.easeInOut',
-      delay: Math.random() * 1200,
+      targets: ring, rotation: Math.PI * 2, repeat: -1, ease: 'Linear',
+      duration: isActive ? 13400 : 52000,
+    });
+    const gem = track(this.add.image(x, y - 17, art.gem).setDepth(z).setAlpha(isActive ? 1 : 0.72));
+    this.tweens.add({
+      targets: gem, y: y - 17 - (isActive ? 3.7 : 1.5), yoyo: true, repeat: -1,
+      duration: 1600, ease: 'Sine.easeInOut', delay: Math.random() * 1600,
     });
 
-    const label     = isActive ? (roomName ?? key) : '???';
-    const labelFill = isActive ? '#ffffff' : '#666688';
-    track(this.add.text(x, y - 80, label, {
-      fontSize: '13px', fill: labelFill, stroke: '#000000', strokeThickness: 3,
-    }).setOrigin(0.5).setDepth(20));
+    const label = isActive ? (roomName ?? key) : '???';
+    track(phaserText(this, x, y - 65, label, 15, isActive ? ART.white : ART.cream).setDepth(20));
 
-    const countText = track(this.add.text(x, y - 62, '', {
+    const countText = track(this.add.text(x, y - 47, '', {
       fontSize: '11px', fill: '#aaffaa', stroke: '#000000', strokeThickness: 2,
     }).setOrigin(0.5).setDepth(20));
 
     let claimHint  = null;
     let updateHint = null;
     if (!isActive) {
-      claimHint = track(this.add.text(x, y - 96, '[E] Claim Portal', {
+      claimHint = track(this.add.text(x, y - 90, '[E] Claim Portal', {
         fontSize: '12px', fill: '#ccccaa', stroke: '#000000', strokeThickness: 3,
       }).setOrigin(0.5).setDepth(20).setVisible(false));
     } else if (isLocked) {
-      updateHint = track(this.add.text(x, y - 96, '🔒 Owned by another creator', {
+      updateHint = track(this.add.text(x, y - 90, '🔒 Owned by another creator', {
         fontSize: '12px', fill: '#e07a7a', stroke: '#000000', strokeThickness: 3,
       }).setOrigin(0.5).setDepth(20).setVisible(false));
     } else {
-      updateHint = track(this.add.text(x, y - 96, '[U] Update World', {
+      updateHint = track(this.add.text(x, y - 90, '[U] Update World', {
         fontSize: '12px', fill: '#aaddff', stroke: '#000000', strokeThickness: 3,
       }).setOrigin(0.5).setDepth(20).setVisible(false));
     }
@@ -277,239 +261,12 @@ export default class WorldScene extends Phaser.Scene {
     return { objects, countText, claimHint, updateHint };
   }
 
-  // ── Background ────────────────────────────────────────────────────────────
-  // A big sky wash across the WHOLE canvas, including the backdrop band
-  // beyond the walkable city — this is the "Super Mario background" layer:
-  // it sits behind everything and is visible whenever the camera can see
-  // past the city's edge, giving a sense of a much bigger world beyond
-  // where the player can actually walk.
-  _createBackdrop() {
-    const sky = this.add.graphics().setDepth(0);
-    sky.fillGradientStyle(0x8FC6EA, 0x8FC6EA, 0xD9EEF9, 0xD9EEF9, 1);
-    sky.fillRect(0, 0, WORLD_W, WORLD_H);
-  }
-
-  // Pavement fill for the walkable city footprint only — plots/streets/hub
-  // draw on top of this within CITY_X0..CITY_X0+CITY_W (and the Y
-  // equivalent); any gap left between plots (streets) shows this colour
-  // through, so no separate street polygons are needed.
-  _createCityGround() {
-    const pavement = this.add.graphics().setDepth(1);
-    pavement.fillStyle(0xD9D3C4);
-    pavement.fillRect(CITY_X0, CITY_Y0, CITY_W, CITY_H);
-  }
-
-  // ── Streets & Plots ───────────────────────────────────────────────────────
-  // Draws every plot from the shared, generated town-square layout
-  // (src/shared/townSquareLayout.js) as a filled polygon/triangle. Portals
-  // themselves are drawn separately by _drawPortal(), on top of these, once
-  // slot assignment data comes back from the server.
-  _createStreetsAndPlots() {
-    // Drop shadow under every plot, offset down-right — a cheap way to read
-    // each plot as slightly raised above street level (oblique/"Pokemon"
-    // depth cue) without a full elevation system.
-    const SHADOW_OFFSET = 8;
-    const shadow = this.add.graphics().setDepth(3.2);
-    const gfx = this.add.graphics().setDepth(3.5);
-    for (const plot of PLOTS) {
-      const shadowPts = plot.points.map(([x, y]) => ({ x: x + SHADOW_OFFSET, y: y + SHADOW_OFFSET }));
-      shadow.fillStyle(0x000000, 0.18);
-      shadow.fillPoints(shadowPts, true);
-
-      const pts = plot.points.map(([x, y]) => ({ x, y }));
-      gfx.fillStyle(plot.color, 0.9);
-      gfx.fillPoints(pts, true);
-      gfx.lineStyle(2, 0xFFFFFF, 0.35);
-      gfx.strokePoints(pts, true);
-    }
-    this._createStreetProps();
-  }
-
-  // Small lamp-post props scattered on street/alley ground (never on a plot
-  // or the hub) — scattered vertical elements break up the flat ground plane
-  // for the same oblique-depth reason as the plot shadows above.
-  _createStreetProps() {
-    for (const { x, y } of STREET_PROPS) {
-      const depth = 5 + y / 200;
-      this.add.ellipse(x + 3, y + 4, 22, 10, 0x000000, 0.2).setDepth(depth - 0.01);
-
-      const container = this.add.container(x, y).setDepth(depth);
-      const gfx = this.add.graphics();
-      gfx.fillStyle(0x4A4A55);
-      gfx.fillRect(-4, -46, 8, 46);
-      gfx.fillStyle(0x33333D);
-      gfx.fillRect(-10, -50, 20, 6);
-      gfx.fillStyle(0xFFE28A, 0.9);
-      gfx.fillCircle(0, -50, 9);
-      gfx.fillStyle(0xFFE28A, 0.18);
-      gfx.fillCircle(0, -50, 20);
-      container.add(gfx);
-    }
-  }
-
-  // ── Central Garden ────────────────────────────────────────────────────────
-  // A small plaza garden at the centre of the town square: lawn, trees, and
-  // a fountain. Only the fountain itself is solid — the lawn is walkable.
-  _createGarden() {
-    const { cx, cy, w, h } = HUB_BOUNDS;
-    const halfW = w / 2, halfH = h / 2;
-
-    const gfx = this.add.graphics().setDepth(4);
-    gfx.fillStyle(0x8FBC6A);
-    gfx.fillRect(cx - halfW, cy - halfH, w, h);
-    gfx.lineStyle(6, 0x5E8A3A, 0.9);
-    gfx.strokeRect(cx - halfW, cy - halfH, w, h);
-
-    this.add.text(cx, cy - halfH - 26, 'TOWN GARDEN', {
-      fontSize: '16px', fill: '#3d1f00', fontStyle: 'bold', stroke: '#ffffff', strokeThickness: 2,
-    }).setOrigin(0.5).setDepth(5);
-
-    // Trees around the lawn, clear of the fountain in the middle
-    const TREE_OFFSETS = [
-      [-halfW + 60, -halfH + 55], [halfW - 60, -halfH + 55],
-      [-halfW + 60, halfH - 55],  [halfW - 60, halfH - 55],
-      [-halfW + 55, 0], [halfW - 55, 0],
-      [0, -halfH + 50], [0, halfH - 50],
-    ];
-    for (const [ox, oy] of TREE_OFFSETS) this._createTree(cx + ox, cy + oy);
-
-    // Fountain
-    const R = 78;
-    this.add.ellipse(cx + 5, cy + 8, R * 2 + 10, R * 0.9, 0x000000, 0.15).setDepth(4.4);
-    const fgfx = this.add.graphics().setDepth(4.5);
-    fgfx.fillStyle(0xC8BFA6); fgfx.fillCircle(cx, cy, R);
-    fgfx.fillStyle(0x6FB8D9); fgfx.fillCircle(cx, cy, R - 14);
-    fgfx.fillStyle(0x8FD0E8, 0.7); fgfx.fillCircle(cx, cy, R - 30);
-    fgfx.fillStyle(0xB8B09A); fgfx.fillCircle(cx, cy, 16);
-    fgfx.fillStyle(0xEAF6FA, 0.85); fgfx.fillCircle(cx, cy, 7);
-    this.tweens.add({ targets: fgfx, alpha: 0.82, duration: 1600, yoyo: true, repeat: -1, ease: 'Sine.easeInOut' });
-
-    // Solid collider — only the fountain itself blocks movement, not the lawn
-    const hitbox = this.add.rectangle(cx, cy, R * 1.6, R * 1.6, 0x000000, 0);
-    this.physics.add.existing(hitbox, true);
-    this.physics.add.collider(this.player, hitbox);
-
-    // First-creation idea prompt hint — proximity-gated like the portal
-    // hints, toggled in update()'s "Fountain proximity" block.
-    this._fountainHint = this.add.text(cx, cy - R - 20, '[I]  First Creation Idea', {
+  // [I] First Creation Idea — used to sit on the old fountain; now hovers
+  // over the dragon playground that replaced it. Proximity-gated in update().
+  _createIdeaHint() {
+    this._fountainHint = this.add.text(IDEA_SPOT.x, HUB_BOUNDS.cy - 145, '[I]  First Creation Idea', {
       fontSize: '12px', fill: '#ccddaa', stroke: '#000000', strokeThickness: 3,
     }).setOrigin(0.5).setDepth(20).setVisible(false);
-  }
-
-  _createTree(x, y) {
-    const depth = 5 + y / 200;
-    this.add.ellipse(x + 4, y + 6, 34, 14, 0x000000, 0.18).setDepth(depth - 0.01);
-    const container = this.add.container(x, y).setDepth(depth);
-    const gfx = this.add.graphics();
-    gfx.fillStyle(0x6B4A2E);
-    gfx.fillRect(-5, -34, 10, 34);
-    gfx.fillStyle(0x4C9A4C);
-    gfx.fillCircle(0, -46, 22);
-    gfx.fillStyle(0x5CB35C);
-    gfx.fillCircle(-10, -38, 16);
-    gfx.fillCircle(11, -40, 16);
-    container.add(gfx);
-  }
-
-  // ── HDB skyline ───────────────────────────────────────────────────────────
-  // A row of simple flat-fronted building silhouettes lines the inner edge
-  // of the backdrop band on all four sides — like distant blocks visible
-  // just beyond the city you're walking through, never enterable.
-  _createSkylineBuildings() {
-    const PALETTE = [0x9FB4C7, 0x8AA3B8, 0xB0C4D6, 0x7C93A8];
-    const rows = [
-      { axis: 'x', from: CITY_X0, to: CITY_X0 + CITY_W, edge: CITY_Y0, dir: -1 },              // top
-      { axis: 'x', from: CITY_X0, to: CITY_X0 + CITY_W, edge: CITY_Y0 + CITY_H, dir: 1 },      // bottom
-      { axis: 'y', from: CITY_Y0, to: CITY_Y0 + CITY_H, edge: CITY_X0, dir: -1 },              // left
-      { axis: 'y', from: CITY_Y0, to: CITY_Y0 + CITY_H, edge: CITY_X0 + CITY_W, dir: 1 },      // right
-    ];
-    for (const row of rows) {
-      let pos = row.from;
-      while (pos < row.to) {
-        const w = Phaser.Math.Between(90, 180);
-        const h = Phaser.Math.Between(180, 480);
-        const color = Phaser.Utils.Array.GetRandom(PALETTE);
-        this._drawSkylineBuilding(row, pos, w, h, color);
-        pos += w + Phaser.Math.Between(10, 30);
-      }
-    }
-  }
-
-  _drawSkylineBuilding(row, pos, w, h, color) {
-    const gfx = this.add.graphics().setDepth(0.5);
-    let x, y, bw, bh;
-    if (row.axis === 'x') {
-      bw = w; bh = h; x = pos;
-      y = row.dir < 0 ? row.edge - h : row.edge;
-    } else {
-      bw = h; bh = w; y = pos;
-      x = row.dir < 0 ? row.edge - h : row.edge;
-    }
-    gfx.fillStyle(color, 0.85);
-    gfx.fillRect(x, y, bw, bh);
-    gfx.fillStyle(0xFFFFFF, 0.25);
-    for (let wy = y + 10; wy < y + bh - 10; wy += 14) {
-      for (let wx = x + 10; wx < x + bw - 10; wx += 14) {
-        gfx.fillRect(wx, wy, 8, 8);
-      }
-    }
-  }
-
-  // ── Backdrop clouds ───────────────────────────────────────────────────────
-  // Big drifting clouds scattered across the backdrop band only — never over
-  // the walkable city — so they read as distant background, not decorations
-  // sitting on the ground.
-  _createBackdropClouds() {
-    for (let i = 0; i < 12; i++) {
-      const side = Phaser.Math.Between(0, 3);
-      let x, y;
-      if (side === 0)      { x = Phaser.Math.Between(0, WORLD_W); y = Phaser.Math.Between(40, CITY_Y0 - 80); }
-      else if (side === 1) { x = Phaser.Math.Between(0, WORLD_W); y = Phaser.Math.Between(CITY_Y0 + CITY_H + 80, WORLD_H - 40); }
-      else if (side === 2) { x = Phaser.Math.Between(40, CITY_X0 - 80); y = Phaser.Math.Between(0, WORLD_H); }
-      else                 { x = Phaser.Math.Between(CITY_X0 + CITY_W + 80, WORLD_W - 40); y = Phaser.Math.Between(0, WORLD_H); }
-
-      const scale = Phaser.Math.FloatBetween(1.4, 2.4);
-      const container = this.add.container(x, y).setDepth(1.2).setScale(scale);
-      const gfx = this.add.graphics();
-      gfx.fillStyle(0xFFFFFF, 0.92);
-      gfx.fillEllipse(-32, 4, 76, 32); gfx.fillEllipse(-8, -12, 58, 40); gfx.fillEllipse(28, 4, 64, 28);
-      container.add(gfx);
-      this.tweens.add({
-        targets: container, x: x + Phaser.Math.Between(-120, 120),
-        duration: Phaser.Math.Between(16000, 26000),
-        yoyo: true, repeat: -1, ease: 'Sine.easeInOut', delay: Phaser.Math.Between(0, 8000),
-      });
-    }
-  }
-
-  // ── Moon & stars ──────────────────────────────────────────────────────────
-  // Placed in the top backdrop band only — a fixed "up" for the sky, rather
-  // than floating over the whole map.
-  _createMoonAndStars() {
-    const starGfx = this.add.graphics().setDepth(0.8);
-    starGfx.fillStyle(0xFFFFEE);
-    for (let i = 0; i < 24; i++) {
-      const sx = Phaser.Math.Between(0, WORLD_W), sy = Phaser.Math.Between(20, CITY_Y0 - 100);
-      starGfx.fillRect(sx, sy, 3, 3);
-    }
-    for (let i = 0; i < 6; i++) {
-      const sg = this.add.graphics().setDepth(0.9);
-      sg.fillStyle(0xFFFFDD); sg.fillRect(0, 0, 4, 4);
-      sg.setPosition(Phaser.Math.Between(0, WORLD_W), Phaser.Math.Between(20, CITY_Y0 - 100));
-      this.tweens.add({
-        targets: sg, alpha: 0.1, duration: Phaser.Math.Between(700, 2200),
-        yoyo: true, repeat: -1, ease: 'Sine.easeInOut', delay: Phaser.Math.Between(0, 2500),
-      });
-    }
-
-    const moonX = CITY_X0 + CITY_W * 0.78, moonY = CITY_Y0 * 0.4;
-    const container = this.add.container(moonX, moonY).setDepth(1).setScale(2.2);
-    const gfx = this.add.graphics();
-    gfx.fillStyle(0xFFF5CC, 0.35); gfx.fillCircle(0, 0, 46);
-    gfx.fillStyle(0xFFF5CC);       gfx.fillCircle(0, 0, 34);
-    gfx.fillStyle(0xEEE5AA, 0.55);
-    gfx.fillCircle(-8, -7, 6); gfx.fillCircle(8, 7, 4); gfx.fillCircle(-2, 13, 3);
-    container.add(gfx);
   }
 
   // ── Player ────────────────────────────────────────────────────────────────
@@ -547,12 +304,18 @@ export default class WorldScene extends Phaser.Scene {
     // city's edge, the same way Mario's background is visible but not walkable.
     this.physics.world.setBounds(CITY_X0, CITY_Y0, CITY_W, CITY_H);
     this.cameras.main.setBounds(0, 0, WORLD_W, WORLD_H);
-    // Zoomed out from the default 1.0 so more of the town square is visible
-    // at once, without touching the base canvas size — the canvas itself is
-    // left alone because RoomScene's mini-game overlay and existing approved
-    // student mini-games hardcode coordinates against it.
-    this.cameras.main.setZoom(0.7);
-    this.cameras.main.startFollow(this.player, true, 0.1, 0.1);
+    // Zoom scales with the window (from the town art redesign) so the baked
+    // pixel art reads at a similar size on any screen; follow offset keeps
+    // the player slightly below centre so more of the street ahead shows.
+    this._resizeView();
+    this.cameras.main.startFollow(this.player, true, 0.1, 0.1, 0, 75);
+    this.scale.on('resize', this._resizeView, this);
+  }
+
+  _resizeView() {
+    if (this._transitioning) return; // the portal transition tweens zoom itself
+    const { width, height } = this.scale;
+    this.cameras.main.setZoom(Phaser.Math.Clamp(Math.min(width / 1210, height / 830), 0.7, 1.24));
   }
 
   _setupInput() {
@@ -563,7 +326,8 @@ export default class WorldScene extends Phaser.Scene {
     });
     this._keyE = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.E); // claim/enter a portal
     this._keyU = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.U); // update an owned world
-    this._keyI = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.I); // fountain: first-creation idea prompt
+    this._keyI = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.I); // playground: first-creation idea prompt
+    this._keyN = this.input.keyboard.addKey(Phaser.Input.Keyboard.KeyCodes.N); // day / dusk lighting
     this.input.keyboard.on('keydown-ESC', () => {
       if (this._claimOpen) this._closeClaimOverlay();
       if (this._fountainOverlayOpen) this._closeFountainOverlay();
@@ -904,6 +668,8 @@ export default class WorldScene extends Phaser.Scene {
 
   // ── Update Loop ────────────────────────────────────────────────────────────
   update(time, delta) {
+    animateTownArt(this, time, delta);
+
     // Runs unconditionally, before any local-overlay early return below —
     // other players keep animating smoothly even while the local player has
     // a claim form open, since they're moving independently over the
@@ -945,13 +711,23 @@ export default class WorldScene extends Phaser.Scene {
       }
     }
 
+    // Day / dusk toggle — polled here (not a keydown listener) so typing an
+    // "n" into an open overlay can't trigger it: update() returns early
+    // above whenever an overlay is open.
+    if (Phaser.Input.Keyboard.JustDown(this._keyN)) {
+      this.dusk = !this.dusk;
+      this.events.emit('lighting', this.dusk);
+    }
+
     // ── Portal proximity ───────────────────────────────────────────────────
+    let guideAction = '';
     for (const door of this.doorZones) {
       const dist = Phaser.Math.Distance.Between(this.player.x, this.player.y, door.x, door.y);
 
       if (door.roomModule) {
         // Active portal — enter on close approach, update hint at medium range
         const nearUpdate = dist < CLAIM_RADIUS && dist >= PORTAL_RADIUS;
+        if (dist < CLAIM_RADIUS) guideAction = `Walk in  Enter ${door.roomName ?? door.key}`;
         const hint = this._updateHints.get(door.key);
         if (hint) hint.setVisible(nearUpdate);
         if (nearUpdate && Phaser.Input.Keyboard.JustDown(this._keyU)) {
@@ -988,6 +764,7 @@ export default class WorldScene extends Phaser.Scene {
         // Dim/unclaimed portal — show claim hint, press E to open overlay
         const hint = this._claimHints.get(door.key);
         const near = dist < CLAIM_RADIUS;
+        if (near) guideAction = 'E  Claim Portal';
         if (hint) hint.setVisible(near);
         if (near && Phaser.Input.Keyboard.JustDown(this._keyE)) {
           this._openClaimOverlay(door.key, false);
@@ -997,13 +774,15 @@ export default class WorldScene extends Phaser.Scene {
 
     // ── Fountain proximity ─────────────────────────────────────────────────
     if (this._fountainHint) {
-      const fdist = Phaser.Math.Distance.Between(this.player.x, this.player.y, HUB_BOUNDS.cx, HUB_BOUNDS.cy);
+      const fdist = Phaser.Math.Distance.Between(this.player.x, this.player.y, IDEA_SPOT.x, IDEA_SPOT.y);
       const fnear = fdist < FOUNTAIN_RADIUS;
+      if (fnear) guideAction = 'I  First Creation Idea';
       this._fountainHint.setVisible(fnear);
       if (fnear && Phaser.Input.Keyboard.JustDown(this._keyI)) {
         this._openFountainOverlay();
       }
     }
+    this.guideAction = guideAction;
   }
 
   // ── Fountain Idea-Prompt Overlay ────────────────────────────────────────────
