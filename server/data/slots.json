@@ -47,8 +47,14 @@
   },
   "slot08": {
     "fileName": "ming-jian.js",
-    "roomName": "Ming Jian",
-    "claimedBy": "Ming Jian"
+    "roomName": "OPERATION MIDNIGHT",
+    "claimedBy": "OPERATION MIDNIGHT",
+    "uid": "CwprgHmzH8aFS9cANGGQd5ILjR03",
+    "roomVersion": 1785553541497,
+    "gameFileName": "game-slot08.js",
+    "gameVersion": 1785555207729,
+    "musicFileName": "music-slot08.js",
+    "musicVersion": 1785554848585
   },
   "slot10": {
     "fileName": "danielle-world.js",
@@ -82,7 +88,9 @@
     "uid": "6EHvKQewrmdEemg5VMUc0pKvdOk1",
     "roomVersion": 1784970911880,
     "musicFileName": "music-slot32.js",
-    "musicVersion": 1784971011672
+    "musicVersion": 1784971011672,
+    "gameFileName": "game-slot32.js",
+    "gameVersion": 1785547905707
   },
   "slot14": {
     "fileName": "japanese-cafe-snails.js",
@@ -90,5 +98,66 @@
     "claimedBy": "Japanese Cafe Snails",
     "uid": "xwz1UzoZR6c4poBLrinangKTEXn1",
     "roomVersion": 1784972395962
+  },
+  "slot43": {
+    "fileName": "george-o22.js",
+    "roomName": "George O22",
+    "claimedBy": "George O22",
+    "uid": "LmuBpEvaUyXceePNHsQEbMtQIEl1",
+    "roomVersion": 1785553742219,
+    "gameFileName": "game-slot43.js",
+    "gameVersion": 1785555100797,
+    "musicFileName": "music-slot43.js",
+    "musicVersion": 1785554809093
+  },
+  "slot49": {
+    "fileName": "idioit-island.js",
+    "roomName": "Idioit Island",
+    "claimedBy": "Idioit Island",
+    "uid": "uE25KTEc2OOSfYrrJz4BdJwbqbO2",
+    "roomVersion": 1785553882487,
+    "musicFileName": "music-slot49.js",
+    "musicVersion": 1785554745492
+  },
+  "slot58": {
+    "fileName": "equestrian-ground.js",
+    "roomName": "Equestrian Ground",
+    "claimedBy": "Equestrian Ground",
+    "uid": "9JPc7ZERlVZJW9F5YfMghf6MWRq2",
+    "roomVersion": 1785552583348
+  },
+  "slot63": {
+    "fileName": "racing-track.js",
+    "roomName": "Racing track",
+    "claimedBy": "Racing track",
+    "uid": "vidQ9b85DZYMKHCBN1EQIKvTwbG3",
+    "roomVersion": 1785554206852
+  },
+  "slot65": {
+    "fileName": "skyscrapers.js",
+    "roomName": "Skyscrapers",
+    "claimedBy": "Skyscrapers",
+    "uid": "UMGBOmNbKSYVenSX4Dw4WSIUDt23",
+    "roomVersion": 1785552806058,
+    "musicFileName": "music-slot65.js",
+    "musicVersion": 1785553736133
+  },
+  "slot69": {
+    "fileName": "default-world.js",
+    "roomName": "Default world",
+    "claimedBy": "Default world",
+    "uid": "acpq7r7owzLDyuikqwldKtwVpBL2",
+    "roomVersion": 1785553730298,
+    "musicFileName": "music-slot69.js",
+    "musicVersion": 1785554400589
+  },
+  "slot70": {
+    "fileName": "deployement-test.js",
+    "roomName": "deployement test",
+    "claimedBy": "deployement test",
+    "uid": "6EHvKQewrmdEemg5VMUc0pKvdOk1",
+    "roomVersion": 1784988646143,
+    "musicFileName": "music-slot70.js",
+    "musicVersion": 1784988709420
   }
 }
