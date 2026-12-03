@@ -977,6 +977,18 @@ world-space + camera-follow and were unaffected).
 **This was the last phase in the Phases 1–17 baseline draft — now fully
 complete. Only the Deferred Follow-Ups sweep (below) remains.**
 
+**Persistent storage on Railway (2026-12-03):** Railway rebuilds the
+container from git on every deploy, so creations approved on prod since the
+last git sync were wiped (incident 2026-11-26, restored in `5757966`). Fix:
+a Railway volume (`world-of-codes-volume`, mount path `/data`). When
+`RAILWAY_VOLUME_MOUNT_PATH` (or `PERSIST_DIR`) is set, the server reads and
+writes `/data/rooms`, `/data/objects` and `/data/data/slots.json` instead of
+the git paths; on boot it copies in any git file the volume lacks (never
+overwrites). Consequence: git is no longer the full record of approved
+work — the volume is (Firestore `creationMeta` still holds every version's
+code as a backup), and editing a room file in git won't change a copy
+already on the volume. Local dev without the env var is unchanged.
+
 ---
 
 ### Admin panel redesign (threaded through Phases 9–16, not a separate phase)
