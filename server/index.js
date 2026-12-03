@@ -6,7 +6,7 @@ import { Server, Room } from 'colyseus';
 import { PlayerState, WorldState } from '../src/shared/schema.js';
 import { PLOTS as PORTAL_SLOTS } from '../src/shared/townSquareLayout.js';
 import express from 'express';
-import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync } from 'fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, unlinkSync, readdirSync, statSync, copyFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { execFileSync } from 'child_process';
@@ -18,11 +18,44 @@ import { sanitizeObjectConfig } from '../src/engine/ObjectRenderer.js';
 
 const __dirname  = dirname(fileURLToPath(import.meta.url));
 const ROOT       = join(__dirname, '..');
-const ROOMS_DIR  = join(ROOT, 'src', 'rooms');
-const OBJECTS_DIR = join(ROOT, 'src', 'objects'); // interactive-object files (Phase 11 milestone 3)
 const ADMIN_HTML = join(ROOT, 'admin.html');
-const DATA_DIR   = join(__dirname, 'data');
-const SLOTS_FILE = join(DATA_DIR, 'slots.json');
+
+// Where approved creations are stored. In git they live in src/rooms,
+// src/objects and server/data/slots.json — but Railway rebuilds the container
+// from git on every deploy, wiping anything approved since the last git sync
+// (2026-11-26 incident). When a persistent volume is attached, Railway sets
+// RAILWAY_VOLUME_MOUNT_PATH and everything is read/written there instead.
+// PERSIST_DIR overrides it (e.g. to test locally). Unset → old git paths,
+// so local dev is unchanged.
+const GIT_ROOMS_DIR   = join(ROOT, 'src', 'rooms');
+const GIT_OBJECTS_DIR = join(ROOT, 'src', 'objects');
+const GIT_DATA_DIR    = join(__dirname, 'data');
+const PERSIST_DIR = process.env.PERSIST_DIR || process.env.RAILWAY_VOLUME_MOUNT_PATH || null;
+const ROOMS_DIR   = PERSIST_DIR ? join(PERSIST_DIR, 'rooms')   : GIT_ROOMS_DIR;
+const OBJECTS_DIR = PERSIST_DIR ? join(PERSIST_DIR, 'objects') : GIT_OBJECTS_DIR; // interactive-object files (Phase 11 milestone 3)
+const DATA_DIR    = PERSIST_DIR ? join(PERSIST_DIR, 'data')    : GIT_DATA_DIR;
+const SLOTS_FILE  = join(DATA_DIR, 'slots.json');
+// creation-kinds declare targetDir as a git path; map it to the live dir.
+const TARGET_DIRS = { 'src/rooms': ROOMS_DIR, 'src/objects': OBJECTS_DIR };
+
+// Seed the volume from git: copy any git file the volume doesn't have yet.
+// Never overwrites — once on the volume, the volume's copy is the live one
+// (it may be newer than git). On the very first boot this copies everything.
+if (PERSIST_DIR) {
+  for (const [from, to] of [[GIT_ROOMS_DIR, ROOMS_DIR], [GIT_OBJECTS_DIR, OBJECTS_DIR], [GIT_DATA_DIR, DATA_DIR]]) {
+    mkdirSync(to, { recursive: true });
+    if (!existsSync(from)) continue;
+    let copied = 0;
+    for (const name of readdirSync(from)) {
+      const src = join(from, name);
+      if (!statSync(src).isFile() || existsSync(join(to, name))) continue;
+      copyFileSync(src, join(to, name));
+      copied++;
+    }
+    console.log(`[Server] Volume seed ${from} → ${to}: ${copied} new file(s)`);
+  }
+  console.log(`[Server] Using persistent storage at ${PERSIST_DIR}`);
+}
 
 const ADMIN_PASSWORD = 'impactground';
 
@@ -1398,7 +1431,7 @@ const gameServer = new Server({
           slotKey: sub.slotKey, displayName: sub.displayName,
           existingFileName: existing?.fileName, id: sub.id,
         });
-        writeFileSync(join(ROOT, kindMod.targetDir, fileName), sub.code, 'utf8');
+        writeFileSync(join(TARGET_DIRS[kindMod.targetDir], fileName), sub.code, 'utf8');
 
         if (sub.kind === 'room') {
           // Spread the existing entry first so a room update doesn't silently
