@@ -277,6 +277,17 @@ export default class ProfileScene extends Phaser.Scene {
     });
   }
 
+  // Your own Store Room only — it's private, so there is never a button on
+  // someone else's profile. Works from both entry modes: the profile hands
+  // StoreRoomScene its own init data so Back comes straight back here (and
+  // in 'overlay' mode WorldScene simply stays paused the whole time).
+  _handleStoreRoom() {
+    this.scene.start('StoreRoomScene', {
+      self: this._self,
+      profileData: { self: this._self, targetUid: this._self.uid, entryMode: this._entryMode },
+    });
+  }
+
   _handlePrimaryAction() {
     if (this._entryMode === 'landing') {
       this.scene.start('WorldScene', {
@@ -320,12 +331,16 @@ export default class ProfileScene extends Phaser.Scene {
         <div id="woc-profile-pane-feedback" style="display:none"></div>
       </div>
       <div style="padding:1rem 1.5rem;border-top:1px solid #F0E4C8;flex-shrink:0">
+        ${this._isSelf ? `<button id="woc-profile-storeroom" style="width:100%;padding:0.65rem;margin-bottom:0.6rem;background:#2EC4B6;color:#ffffff;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:0.9rem">Store Room</button>` : ''}
         ${this._canEditCharacter() ? `<button id="woc-profile-edit" style="width:100%;padding:0.55rem;margin-bottom:0.6rem;background:#F0E4C8;color:#2D3047;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:0.85rem">Edit Character</button>` : ''}
         <button id="woc-profile-primary" style="width:100%;padding:0.65rem;background:#FF7A59;color:#ffffff;border:none;border-radius:6px;cursor:pointer;font-weight:700;font-size:0.9rem">${primaryLabel}</button>
       </div>`;
     document.body.appendChild(el);
     this._overlayEl = el;
     document.getElementById('woc-profile-primary').onclick = () => this._handlePrimaryAction();
+    if (this._isSelf) {
+      document.getElementById('woc-profile-storeroom').onclick = () => this._handleStoreRoom();
+    }
     if (this._canEditCharacter()) {
       document.getElementById('woc-profile-edit').onclick = () => this._handleEditCharacter();
     }

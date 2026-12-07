@@ -15,6 +15,8 @@ import admin from 'firebase-admin';
 import { getKind } from '../src/creation-kinds/index.js';
 import { sanitizeConfig } from '../src/engine/CharacterRenderer.js';
 import { sanitizeObjectConfig } from '../src/engine/ObjectRenderer.js';
+import { sanitizePostFields, sanitizeReflectionText, POST_LIMITS } from '../src/storeRoom/postSchema.js';
+import { randomUUID } from 'crypto';
 
 const __dirname  = dirname(fileURLToPath(import.meta.url));
 const ROOT       = join(__dirname, '..');
@@ -796,6 +798,165 @@ const gameServer = new Server({
         res.json({ ok: true });
       } catch (e) {
         res.status(500).json({ error: e.message });
+      }
+    });
+
+    // ── Store Room (M1: text posts) ─────────────────────────────────────────────
+    // Each player's private scrapbook. Posts live at
+    // storeRooms/{uid}/posts/{postId} and are only ever read or written by
+    // their owner: every route takes the uid from the verified ID token
+    // (Authorization: Bearer <token>), never from the request, so there is
+    // no way to address someone else's posts. No in-memory cache — unlike
+    // the shared caches above, nothing else on the server needs this data.
+    const storePosts = uid => db.collection('storeRooms').doc(uid).collection('posts');
+
+    async function storeRoomUid(req, res) {
+      const m = /^Bearer (.+)$/.exec(req.get('authorization') ?? '');
+      if (!m) { res.status(401).json({ error: 'Sign-in required' }); return null; }
+      try {
+        return (await admin.auth().verifyIdToken(m[1])).uid;
+      } catch {
+        res.status(401).json({ error: 'Invalid ID token' });
+        return null;
+      }
+    }
+
+    // Read-modify-write one post inside a transaction (two open tabs can't
+    // clobber each other's reflections). `mutate(post)` returns the fields
+    // to update, or { error, status } to refuse.
+    async function updateStorePost(uid, postId, mutate) {
+      const ref = storePosts(uid).doc(postId);
+      return db.runTransaction(async tx => {
+        const snap = await tx.get(ref);
+        if (!snap.exists) return { status: 404, error: 'Post not found' };
+        const post = snap.data();
+        const change = mutate(post);
+        if (change?.error) return change;
+        if (change) tx.update(ref, change);
+        return { post: { id: postId, ...post, ...change } };
+      });
+    }
+
+    function sendStoreResult(res, result) {
+      if (result.error) return res.status(result.status ?? 400).json({ error: result.error });
+      res.json({ post: result.post });
+    }
+
+    app.get('/api/store-room', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      try {
+        const snap = await storePosts(uid).get();
+        res.json({ posts: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+      } catch (e) {
+        console.error('[StoreRoom] load failed:', e);
+        res.status(500).json({ error: 'Could not load your Store Room.' });
+      }
+    });
+
+    app.post('/api/store-room/posts', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const fields = sanitizePostFields(req.body);
+      if (!fields.ok) return res.status(400).json({ error: fields.error });
+      const ref = storePosts(uid).doc();
+      const post = {
+        ...fields.value,
+        happenedOn: fields.value.happenedOn ?? new Date().toISOString().slice(0, 10),
+        photos: [],      // M2
+        objectId: null,  // M3: the game-mode object this post sits in
+        reflections: [],
+        createdAt: Date.now(),
+        editedAt: null,
+      };
+      try {
+        await ref.set(post);
+        res.json({ post: { id: ref.id, ...post } });
+      } catch (e) {
+        console.error('[StoreRoom] create failed:', e);
+        res.status(500).json({ error: 'Could not save the post.' });
+      }
+    });
+
+    app.post('/api/store-room/posts/:id', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const fields = sanitizePostFields(req.body);
+      if (!fields.ok) return res.status(400).json({ error: fields.error });
+      try {
+        sendStoreResult(res, await updateStorePost(uid, req.params.id, post => {
+          const next = { ...fields.value, happenedOn: fields.value.happenedOn ?? post.happenedOn };
+          const changed = Object.keys(next).some(k => JSON.stringify(next[k]) !== JSON.stringify(post[k]));
+          return changed ? { ...next, editedAt: Date.now() } : null;
+        }));
+      } catch (e) {
+        console.error('[StoreRoom] edit failed:', e);
+        res.status(500).json({ error: 'Could not save the post.' });
+      }
+    });
+
+    app.post('/api/store-room/posts/:id/delete', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      try {
+        // M2: also delete the post's photos from Storage.
+        await storePosts(uid).doc(req.params.id).delete();
+        res.json({ ok: true });
+      } catch (e) {
+        console.error('[StoreRoom] delete failed:', e);
+        res.status(500).json({ error: 'Could not delete the post.' });
+      }
+    });
+
+    app.post('/api/store-room/posts/:id/reflections', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const text = sanitizeReflectionText(req.body?.text);
+      if (!text.ok) return res.status(400).json({ error: text.error });
+      try {
+        sendStoreResult(res, await updateStorePost(uid, req.params.id, post => {
+          const list = post.reflections ?? [];
+          if (list.length >= POST_LIMITS.REFLECTIONS_MAX)
+            return { error: `A post can hold at most ${POST_LIMITS.REFLECTIONS_MAX} reflections.` };
+          return { reflections: [...list, { id: randomUUID(), text: text.value, createdAt: Date.now(), editedAt: null }] };
+        }));
+      } catch (e) {
+        console.error('[StoreRoom] add reflection failed:', e);
+        res.status(500).json({ error: 'Could not save the reflection.' });
+      }
+    });
+
+    app.post('/api/store-room/posts/:id/reflections/:rid', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const text = sanitizeReflectionText(req.body?.text);
+      if (!text.ok) return res.status(400).json({ error: text.error });
+      try {
+        sendStoreResult(res, await updateStorePost(uid, req.params.id, post => {
+          const list = post.reflections ?? [];
+          const r = list.find(x => x.id === req.params.rid);
+          if (!r) return { status: 404, error: 'Reflection not found' };
+          if (r.text === text.value) return null;
+          return { reflections: list.map(x => x.id === r.id ? { ...x, text: text.value, editedAt: Date.now() } : x) };
+        }));
+      } catch (e) {
+        console.error('[StoreRoom] edit reflection failed:', e);
+        res.status(500).json({ error: 'Could not save the reflection.' });
+      }
+    });
+
+    app.post('/api/store-room/posts/:id/reflections/:rid/delete', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      try {
+        sendStoreResult(res, await updateStorePost(uid, req.params.id, post => {
+          const list = post.reflections ?? [];
+          if (!list.some(x => x.id === req.params.rid)) return { status: 404, error: 'Reflection not found' };
+          return { reflections: list.filter(x => x.id !== req.params.rid) };
+        }));
+      } catch (e) {
+        console.error('[StoreRoom] delete reflection failed:', e);
+        res.status(500).json({ error: 'Could not delete the reflection.' });
       }
     });
 
