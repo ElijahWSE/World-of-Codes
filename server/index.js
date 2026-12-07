@@ -16,6 +16,10 @@ import { getKind } from '../src/creation-kinds/index.js';
 import { sanitizeConfig } from '../src/engine/CharacterRenderer.js';
 import { sanitizeObjectConfig } from '../src/engine/ObjectRenderer.js';
 import { sanitizePostFields, sanitizeReflectionText, POST_LIMITS } from '../src/storeRoom/postSchema.js';
+import {
+  DEFAULT_BACKGROUND_ID, OBJECT_LIMITS as STORE_OBJECT_LIMITS,
+  cleanBackgroundId, cleanFraction, cleanLabel, isPresetKey,
+} from '../src/storeRoom/roomSchema.js';
 import { randomUUID } from 'crypto';
 
 const __dirname  = dirname(fileURLToPath(import.meta.url));
@@ -815,6 +819,8 @@ const gameServer = new Server({
     // no way to address someone else's posts. No in-memory cache — unlike
     // the shared caches above, nothing else on the server needs this data.
     const storePosts = uid => db.collection('storeRooms').doc(uid).collection('posts');
+    const storeRoomDoc = uid => db.collection('storeRooms').doc(uid);
+    const storeObjects = uid => storeRoomDoc(uid).collection('objects');
 
     async function storeRoomUid(req, res) {
       const m = /^Bearer (.+)$/.exec(req.get('authorization') ?? '');
@@ -852,8 +858,15 @@ const gameServer = new Server({
       const uid = await storeRoomUid(req, res);
       if (!uid) return;
       try {
-        const snap = await storePosts(uid).get();
-        res.json({ posts: snap.docs.map(d => ({ id: d.id, ...d.data() })) });
+        // Posts, the game-mode objects (M3) and the chosen background, in one call.
+        const [postSnap, objectSnap, roomSnap] = await Promise.all([
+          storePosts(uid).get(), storeObjects(uid).get(), storeRoomDoc(uid).get(),
+        ]);
+        res.json({
+          posts: postSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+          objects: objectSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+          backgroundId: cleanBackgroundId(roomSnap.data()?.backgroundId) ?? DEFAULT_BACKGROUND_ID,
+        });
       } catch (e) {
         console.error('[StoreRoom] load failed:', e);
         res.status(500).json({ error: 'Could not load your Store Room.' });
@@ -1053,6 +1066,108 @@ const gameServer = new Server({
       } catch (e) {
         console.error('[StoreRoom] delete reflection failed:', e);
         res.status(500).json({ error: 'Could not delete the reflection.' });
+      }
+    });
+
+    // ── Store Room game mode (M3) ───────────────────────────────────────────
+    // The background choice lives on storeRooms/{uid}; placed objects at
+    // storeRooms/{uid}/objects/{objectId} (see src/storeRoom/roomSchema.js).
+    // A post's objectId says which object holds it (null = unplaced).
+    app.post('/api/store-room/background', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const backgroundId = cleanBackgroundId(req.body?.backgroundId);
+      if (!backgroundId) return res.status(400).json({ error: 'Unknown background' });
+      try {
+        await storeRoomDoc(uid).set({ backgroundId }, { merge: true });
+        res.json({ backgroundId });
+      } catch (e) {
+        console.error('[StoreRoom] background failed:', e);
+        res.status(500).json({ error: 'Could not change the background.' });
+      }
+    });
+
+    app.post('/api/store-room/objects', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const { preset } = req.body ?? {};
+      const fx = cleanFraction(req.body?.fx), fy = cleanFraction(req.body?.fy);
+      if (!isPresetKey(preset)) return res.status(400).json({ error: 'Unknown object' });
+      if (fx === null || fy === null) return res.status(400).json({ error: 'Missing position' });
+      try {
+        const count = (await storeObjects(uid).count().get()).data().count;
+        if (count >= STORE_OBJECT_LIMITS.OBJECTS_MAX)
+          return res.status(400).json({ error: `Your Store Room holds up to ${STORE_OBJECT_LIMITS.OBJECTS_MAX} objects.` });
+        const ref = storeObjects(uid).doc();
+        const object = { preset, label: cleanLabel(req.body?.label), fx, fy, createdAt: Date.now() };
+        await ref.set(object);
+        res.json({ object: { id: ref.id, ...object } });
+      } catch (e) {
+        console.error('[StoreRoom] place object failed:', e);
+        res.status(500).json({ error: 'Could not place the object.' });
+      }
+    });
+
+    // Move and/or rename: send any of fx, fy, label.
+    app.post('/api/store-room/objects/:id', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const change = {};
+      for (const k of ['fx', 'fy']) {
+        if (req.body?.[k] === undefined) continue;
+        const v = cleanFraction(req.body[k]);
+        if (v === null) return res.status(400).json({ error: 'Bad position' });
+        change[k] = v;
+      }
+      if (req.body?.label !== undefined) change.label = cleanLabel(req.body.label);
+      if (!Object.keys(change).length) return res.status(400).json({ error: 'Nothing to change' });
+      const ref = storeObjects(uid).doc(req.params.id);
+      try {
+        const object = await db.runTransaction(async tx => {
+          const snap = await tx.get(ref);
+          if (!snap.exists) return null;
+          tx.update(ref, change);
+          return { id: ref.id, ...snap.data(), ...change };
+        });
+        if (!object) return res.status(404).json({ error: 'Object not found' });
+        res.json({ object });
+      } catch (e) {
+        console.error('[StoreRoom] edit object failed:', e);
+        res.status(500).json({ error: 'Could not save the object.' });
+      }
+    });
+
+    // Deleting an object never deletes posts: the ones it held become unplaced.
+    app.post('/api/store-room/objects/:id/delete', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      try {
+        const held = await storePosts(uid).where('objectId', '==', req.params.id).get();
+        const batch = db.batch();
+        held.docs.forEach(d => batch.update(d.ref, { objectId: null }));
+        batch.delete(storeObjects(uid).doc(req.params.id));
+        await batch.commit();
+        res.json({ ok: true, unplaced: held.docs.map(d => d.id) });
+      } catch (e) {
+        console.error('[StoreRoom] delete object failed:', e);
+        res.status(500).json({ error: 'Could not delete the object.' });
+      }
+    });
+
+    // Put a post into an object ({ objectId }) or take it out ({ objectId: null }).
+    // Not an edit of the post, so editedAt is left alone.
+    app.post('/api/store-room/posts/:id/object', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const objectId = req.body?.objectId ?? null;
+      if (objectId !== null && typeof objectId !== 'string') return res.status(400).json({ error: 'Bad object' });
+      try {
+        if (objectId && !(await storeObjects(uid).doc(objectId).get()).exists)
+          return res.status(404).json({ error: 'Object not found' });
+        sendStoreResult(res, await updateStorePost(uid, req.params.id, () => ({ objectId })));
+      } catch (e) {
+        console.error('[StoreRoom] place post failed:', e);
+        res.status(500).json({ error: 'Could not move the post.' });
       }
     });
 

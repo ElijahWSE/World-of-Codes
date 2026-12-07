@@ -8,6 +8,7 @@ import LoginScene from './LoginScene.js';
 import CharacterScene from './CharacterScene.js';
 import ProfileScene from './ProfileScene.js';
 import StoreRoomScene from './StoreRoomScene.js';
+import StoreRoomGameScene from './StoreRoomGameScene.js';
 import WorldScene from './WorldScene.js';
 import TownGuideScene from './TownGuideScene.js';
 import RoomScene from './RoomScene.js';
@@ -54,9 +55,9 @@ const config = {
   // TownGuideScene is the town square's screen-space HUD (title card, mini
   // map, hint bar), launched by WorldScene and slept/woken alongside it.
   // StoreRoomScene is each player's private scrapbook, opened from their own
-  // profile (Store Room M1).
+  // profile (Store Room M1); StoreRoomGameScene is its game mode (M3).
   // RoomScene is launched programmatically when a player walks through a door.
-  scene: [LoginScene, CharacterScene, ProfileScene, StoreRoomScene, WorldScene, TownGuideScene, RoomScene, GameScene]
+  scene: [LoginScene, CharacterScene, ProfileScene, StoreRoomScene, StoreRoomGameScene, WorldScene, TownGuideScene, RoomScene, GameScene]
 };
 
 // Boot the game. Phaser attaches the canvas to `config.parent`.
