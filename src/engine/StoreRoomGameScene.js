@@ -281,6 +281,20 @@ export default class StoreRoomGameScene extends Phaser.Scene {
     cam.setViewport(0, top, w, h);
     cam.setZoom(Math.min(w / L.ROOM_W, h / L.ROOM_H));
     cam.centerOn(L.ROOM_W / 2, L.ROOM_H / 2);
+    this._sharpenTexts();
+  }
+
+  // Phaser draws each text once, at its own size, as a small picture; the
+  // camera zoom then stretches that picture and the letters go soft. Drawing
+  // them at the zoomed size (times the screen's pixel density) keeps them crisp.
+  _textResolution() {
+    return Math.min(4, Math.max(1, this.cameras.main.zoom) * (window.devicePixelRatio || 1));
+  }
+
+  _sharpenTexts() {
+    const r = this._textResolution();
+    for (const t of [this._prompt, ...this._objects.flatMap(e => [e.badge, e.label])])
+      if (t && t.style.resolution !== r) t.setResolution(r);
   }
 
   // Nearest legal origin for a preset: floor objects keep their whole
@@ -341,6 +355,8 @@ export default class StoreRoomGameScene extends Phaser.Scene {
       fontFamily: 'Nunito, system-ui, sans-serif', fontSize: '13px', fontStyle: 'bold', color: '#2D3047',
       backgroundColor: '#FFF6E4', padding: { x: 6, y: 2 },
     }).setOrigin(0.5, 0).setDepth(90).setVisible(false);
+    entry.badge.setResolution(this._textResolution());
+    entry.label.setResolution(this._textResolution());
     this._objects.push(entry);
     if (this._arranging) this.input.setDraggable(container, true);
     this._moveEntry(entry, x, y);
