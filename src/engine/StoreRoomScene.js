@@ -18,12 +18,15 @@
 //               profile, whose own Back then resumes the world.
 // `profileData` is the ProfileScene init data to hand back on return.
 //
-// Views: 'list' (search, tag + date filters, post cards), 'post' (one post,
-// its reflections), 'form' (create / edit). Game mode arrives in M3.
+// Views: 'list' (search, tag/photo/date filters, post cards), 'post' (one
+// post, its photos and reflections), 'form' (create / edit). Photos (M2) are
+// compressed and uploaded by src/storeRoom/photos.js; a full-screen viewer
+// opens over any view. Game mode arrives in M3.
 import Phaser from 'phaser';
 import { apiUrl } from './serverUrl.js';
 import { getFreshIdToken } from '../auth/session.js';
 import { POST_LIMITS, cleanTag } from '../storeRoom/postSchema.js';
+import { preparePhoto, uploadPhoto } from '../storeRoom/photos.js';
 
 const OVERLAY_ID = 'woc-storeroom';
 
@@ -116,6 +119,33 @@ const STYLE = `
 #${OVERLAY_ID} .sr-link{background:none;border:none;font:inherit;font-size:13px;font-weight:700;color:#6E7191;cursor:pointer;
   min-height:36px;padding:0 6px}
 #${OVERLAY_ID} .sr-link-danger{color:#B5401F}
+#${OVERLAY_ID} .sr-strip{display:flex;gap:6px;margin-top:10px}
+#${OVERLAY_ID} .sr-strip img{width:64px;height:64px;object-fit:cover;border-radius:8px;background:#F5ECD9}
+#${OVERLAY_ID} .sr-photos{display:grid;grid-template-columns:repeat(2,1fr);gap:8px;margin:14px 0 0}
+#${OVERLAY_ID} .sr-photo{padding:0;border:none;background:#F5ECD9;border-radius:12px;overflow:hidden;cursor:zoom-in;display:block;width:100%}
+#${OVERLAY_ID} .sr-photo img{width:100%;aspect-ratio:1;object-fit:cover;display:block}
+#${OVERLAY_ID} .sr-photo.one{grid-column:1 / -1}
+#${OVERLAY_ID} .sr-photo.one img{aspect-ratio:auto;max-height:60vh;object-fit:contain}
+#${OVERLAY_ID} .sr-ftiles{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+#${OVERLAY_ID} .sr-ftile{position:relative;aspect-ratio:1;border-radius:10px;overflow:hidden;background:#F5ECD9;display:flex;
+  align-items:center;justify-content:center;color:#6E7191;font-size:13px;text-align:center}
+#${OVERLAY_ID} .sr-ftile img{width:100%;height:100%;object-fit:cover}
+#${OVERLAY_ID} .sr-ftile button{position:absolute;top:4px;right:4px;width:32px;height:32px;border-radius:50%;border:none;
+  background:rgba(45,48,71,0.78);color:#fff;font-size:15px;cursor:pointer;line-height:1}
+#${OVERLAY_ID} .sr-drophint{display:none;color:#6E7191;font-size:14px;margin-left:10px}
+@media (hover:hover) and (pointer:fine){#${OVERLAY_ID} .sr-drophint{display:inline}}
+#${OVERLAY_ID} .sr-dropping #sr-formphotos{outline:3px dashed #2EC4B6;outline-offset:6px;border-radius:12px;background:rgba(46,196,182,0.08)}
+#${OVERLAY_ID} .sr-dropmsg{display:none;position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);
+  background:#2EC4B6;color:#fff;font-weight:700;padding:12px 20px;border-radius:999px;box-shadow:0 6px 20px rgba(45,48,71,0.25);z-index:5;pointer-events:none}
+#${OVERLAY_ID} .sr-dropping .sr-dropmsg{display:block}
+#${OVERLAY_ID} .sr-addphoto{position:relative;overflow:hidden;margin-top:8px}
+#${OVERLAY_ID} .sr-addphoto input{position:absolute;inset:0;opacity:0;cursor:pointer;min-height:0;padding:0}
+#${OVERLAY_ID} .sr-lightbox{position:fixed;inset:0;z-index:10;background:rgba(20,22,34,0.95);display:flex;align-items:center;
+  justify-content:center;padding:calc(56px + env(safe-area-inset-top)) 8px calc(56px + env(safe-area-inset-bottom))}
+#${OVERLAY_ID} .sr-lightbox img{max-width:100%;max-height:100%;object-fit:contain;border-radius:6px}
+#${OVERLAY_ID} .sr-lb-btn{position:absolute;min-width:48px;min-height:48px;border:none;border-radius:999px;background:rgba(255,255,255,0.18);
+  color:#fff;font-size:24px;font-weight:700;cursor:pointer;display:flex;align-items:center;justify-content:center}
+#${OVERLAY_ID} .sr-lb-count{position:absolute;bottom:calc(16px + env(safe-area-inset-bottom));left:0;right:0;text-align:center;color:#fff;font-size:14px}
 #${OVERLAY_ID} hr{border:none;border-top:1px solid #F0E4C8;margin:20px 0}
 `;
 
@@ -131,11 +161,13 @@ export default class StoreRoomScene extends Phaser.Scene {
     this._loaded = false;
     this._loadError = '';
     this._view = { name: 'list' };
-    this._filters = { q: '', tag: null, from: '', to: '' };
+    this._filters = { q: '', tag: null, photos: false, from: '', to: '' };
     this._listScroll = 0;
     this._form = null;          // { id|null, initial, tags[] } while the form is open
     this._editingReflection = null;
     this._reflOpen = false;     // reflections drop-down state on the open post
+    this._lightbox = null;      // { photos, i } while the full-screen photo viewer is open
+    this._photoSeq = 0;
     this._busy = false;
   }
 
@@ -147,7 +179,15 @@ export default class StoreRoomScene extends Phaser.Scene {
 
     document.getElementById(OVERLAY_ID)?.remove(); // stale copy from an earlier visit
     this._createOverlay();
-    this._onKey = e => { if (e.key === 'Escape') this._goBack(); };
+    this._onKey = e => {
+      if (this._lightbox) {
+        if (e.key === 'Escape') this._closeLightbox();
+        else if (e.key === 'ArrowLeft') this._stepLightbox(-1);
+        else if (e.key === 'ArrowRight') this._stepLightbox(1);
+        return;
+      }
+      if (e.key === 'Escape') this._goBack();
+    };
     document.addEventListener('keydown', this._onKey);
     this.events.once('shutdown', () => this._teardown());
 
@@ -157,6 +197,7 @@ export default class StoreRoomScene extends Phaser.Scene {
 
   _teardown() {
     document.removeEventListener('keydown', this._onKey);
+    this._releasePreviews();
     this._el?.remove();
     this._el = null;
     this.input.keyboard.enableGlobalCapture();
@@ -203,10 +244,11 @@ export default class StoreRoomScene extends Phaser.Scene {
   }
 
   _filtered() {
-    const { q, tag, from, to } = this._filters;
+    const { q, tag, photos, from, to } = this._filters;
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     return sortPosts(this._posts).filter(p => {
       if (tag && !(p.tags ?? []).includes(tag)) return false;
+      if (photos && !(p.photos ?? []).length) return false;
       if (from && (p.happenedOn ?? '') < from) return false;
       if (to && (p.happenedOn ?? '') > to) return false;
       if (!words.length) return true;
@@ -231,6 +273,7 @@ export default class StoreRoomScene extends Phaser.Scene {
     const v = this._view;
     if (v.name === 'form') {
       if (this._formDirty() && !window.confirm('Discard your changes?')) return;
+      this._releasePreviews();
       this._form = null;
       this._show(v.id ? { name: 'post', id: v.id } : { name: 'list' });
     } else if (v.name === 'post') {
@@ -253,6 +296,45 @@ export default class StoreRoomScene extends Phaser.Scene {
       const a = e.target.closest('[data-act]');
       if (a && !a.disabled) this._action(a.dataset.act, a.dataset);
     });
+    el.addEventListener('change', e => {
+      if (e.target.id === 'sr-photoinput') { this._addFormPhotos(e.target.files); e.target.value = ''; }
+    });
+    // Drag and drop (laptops): files dropped anywhere on the post form are
+    // added as photos. Elsewhere, a dropped file is ignored rather than
+    // letting the browser navigate away from the game to show it.
+    const hasFiles = e => [...(e.dataTransfer?.types ?? [])].includes('Files');
+    let depth = 0;
+    const setDropping = on => this._root.classList.toggle('sr-dropping', on);
+    el.addEventListener('dragenter', e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth++;
+      if (this._view.name === 'form' && this._canAddPhotos()) setDropping(true);
+    });
+    el.addEventListener('dragover', e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = this._view.name === 'form' && this._canAddPhotos() ? 'copy' : 'none';
+    });
+    el.addEventListener('dragleave', e => {
+      if (!hasFiles(e)) return;
+      if (--depth <= 0) { depth = 0; setDropping(false); }
+    });
+    el.addEventListener('drop', e => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      depth = 0; setDropping(false);
+      if (this._view.name !== 'form' || this._busy) return;
+      const images = [...e.dataTransfer.files].filter(f => f.type.startsWith('image/'));
+      const errEl = this._root.querySelector('#sr-form-error');
+      if (!images.length) { if (errEl) errEl.textContent = 'Only photos can be added here.'; return; }
+      if (!this._canAddPhotos()) { if (errEl) errEl.textContent = `Only ${POST_LIMITS.PHOTOS_MAX} photos fit in a post.`; return; }
+      this._addFormPhotos(images);
+    });
+  }
+
+  _canAddPhotos() {
+    return Boolean(this._form) && this._form.photos.length < POST_LIMITS.PHOTOS_MAX;
   }
 
   _render() {
@@ -290,10 +372,12 @@ export default class StoreRoomScene extends Phaser.Scene {
 
   _renderList() {
     const tags = this._allTags();
+    const anyPhotos = this._posts.some(p => (p.photos ?? []).length);
     const chips = this._root.querySelector('#sr-tagchips');
-    chips.className = tags.length ? 'sr-chips' : '';
-    chips.innerHTML = tags.length
+    chips.className = tags.length || anyPhotos ? 'sr-chips' : '';
+    chips.innerHTML = tags.length || anyPhotos
       ? [`<button class="sr-chip ${this._filters.tag ? '' : 'on'}" data-act="tag" data-tag="">All</button>`,
+         anyPhotos ? `<button class="sr-chip ${this._filters.photos ? 'on' : ''}" data-act="photosfilter">With photos</button>` : '',
          ...tags.map(t => `<button class="sr-chip ${this._filters.tag === t ? 'on' : ''}" data-act="tag" data-tag="${esc(t)}">${esc(t)}</button>`)].join('')
       : '';
 
@@ -311,7 +395,7 @@ export default class StoreRoomScene extends Phaser.Scene {
       return;
     }
     const list = this._filtered();
-    const filtering = this._filters.q || this._filters.tag || this._filters.from || this._filters.to;
+    const filtering = this._filters.q || this._filters.tag || this._filters.photos || this._filters.from || this._filters.to;
     const count = filtering
       ? `${list.length} of ${this._posts.length} post${this._posts.length === 1 ? '' : 's'} match`
       : `${this._posts.length} post${this._posts.length === 1 ? '' : 's'}`;
@@ -328,6 +412,7 @@ export default class StoreRoomScene extends Phaser.Scene {
       <h3>${esc(p.title)}</h3>
       <div class="sr-meta">${meta}${n ? ` · ${n} reflection${n === 1 ? '' : 's'}` : ''}</div>
       ${p.body ? `<p class="sr-excerpt">${esc(p.body)}</p>` : ''}
+      ${(p.photos ?? []).length ? `<div class="sr-strip">${p.photos.map(ph => `<img src="${esc(ph.thumbUrl)}" alt="" loading="lazy" />`).join('')}</div>` : ''}
       ${(p.tags ?? []).length ? `<div>${p.tags.map(t => `<span class="sr-tag">${esc(t)}</span>`).join('')}</div>` : ''}
     </button>`;
   }
@@ -373,6 +458,7 @@ export default class StoreRoomScene extends Phaser.Scene {
         <h2>${esc(p.title)}</h2>
         ${where ? `<div class="sr-meta">Happened ${where}</div>` : ''}
         ${(p.tags ?? []).length ? `<div>${p.tags.map(t => `<span class="sr-tag">${esc(t)}</span>`).join('')}</div>` : ''}
+        ${this._postPhotosHtml(p)}
         ${p.body ? `<div class="sr-body">${esc(p.body)}</div>` : '<div style="height:8px"></div>'}
         <div class="sr-meta" style="font-size:13px;padding-top:10px;border-top:1px solid #F5ECD9">${stamps}</div>
       </article>
@@ -386,6 +472,17 @@ export default class StoreRoomScene extends Phaser.Scene {
           <button class="sr-btn sr-teal sr-small" data-act="refl-add" data-id="${esc(p.id)}">Add reflection</button>
         </div>
       </details>`;
+  }
+
+  // One photo shows whole and large (full copy); several show as square
+  // thumbnails. Tapping any opens the full-screen viewer with full copies.
+  _postPhotosHtml(p) {
+    const ph = p.photos ?? [];
+    if (!ph.length) return '';
+    if (ph.length === 1)
+      return `<div class="sr-photos"><button class="sr-photo one" data-act="viewphoto" data-i="0" aria-label="Open photo"><img src="${esc(ph[0].url)}" alt="" /></button></div>`;
+    return `<div class="sr-photos">${ph.map((x, i) =>
+      `<button class="sr-photo" data-act="viewphoto" data-i="${i}" aria-label="Open photo ${i + 1}"><img src="${esc(x.thumbUrl)}" alt="" /></button>`).join('')}</div>`;
   }
 
   _formHtml() {
@@ -405,6 +502,8 @@ export default class StoreRoomScene extends Phaser.Scene {
       <input id="sr-title" maxlength="${L.TITLE_MAX}" value="${esc(v.title)}" placeholder="What is this about?" />
       <label for="sr-bodytext">Your post <span class="sr-hint">(optional)</span></label>
       <textarea id="sr-bodytext" maxlength="${L.BODY_MAX}" style="min-height:180px" placeholder="What did you see, hear or think?">${esc(v.body)}</textarea>
+      <label>Photos <span class="sr-hint">(up to ${L.PHOTOS_MAX})</span></label>
+      <div id="sr-formphotos">${this._formPhotosHtml()}</div>
       <div class="sr-row">
         <div class="sr-grow"><label for="sr-date">Date it happened</label><input id="sr-date" type="date" value="${esc(v.happenedOn)}" /></div>
       </div>
@@ -418,7 +517,8 @@ export default class StoreRoomScene extends Phaser.Scene {
           <button class="sr-btn sr-ghost" data-act="addtag">Add</button>
         </div>
         ${existing.length ? `<div class="sr-chips">${existing.map(t => `<button class="sr-chip" data-act="picktag" data-tag="${esc(t)}">+ ${esc(t)}</button>`).join('')}</div>` : ''}` : ''}
-      <div class="sr-error" id="sr-form-error"></div>`;
+      <div class="sr-error" id="sr-form-error"></div>
+      <div class="sr-dropmsg">Drop to add photos</div>`;
   }
 
   _wireInputs() {
@@ -441,7 +541,8 @@ export default class StoreRoomScene extends Phaser.Scene {
     const initial = post
       ? { title: post.title, body: post.body, happenedOn: post.happenedOn ?? '', place: post.place, tags: [...(post.tags ?? [])] }
       : { title: '', body: '', happenedOn: todayLocal(), place: '', tags: [] };
-    this._form = { id: post?.id ?? null, initial, tags: [...initial.tags] };
+    const photos = (post?.photos ?? []).map(ph => ({ kind: 'saved', key: ph.id, ...ph }));
+    this._form = { id: post?.id ?? null, initial, tags: [...initial.tags], photos, initialPhotoIds: photos.map(x => x.key) };
     this._show({ name: 'form', id: post?.id ?? null });
     if (!post) this._root.querySelector('#sr-title')?.focus();
   }
@@ -463,6 +564,7 @@ export default class StoreRoomScene extends Phaser.Scene {
     const was = this._form.initial;
     return ['title', 'body', 'happenedOn', 'place'].some(k => (now[k] ?? '').trim() !== (was[k] ?? '').trim()) ||
       JSON.stringify(now.tags) !== JSON.stringify(was.tags) ||
+      JSON.stringify(this._form.photos.map(x => x.key)) !== JSON.stringify(this._form.initialPhotoIds) ||
       Boolean(this._root.querySelector('#sr-taginput')?.value.trim());
   }
 
@@ -488,6 +590,107 @@ export default class StoreRoomScene extends Phaser.Scene {
     this._root.querySelector('#sr-taginput')?.focus();
   }
 
+  // ── Form photos ───────────────────────────────────────────────────────────
+  // Items: 'saved' (already on the post), 'preparing' (being compressed),
+  // 'ready' (compressed, not uploaded), 'uploaded' (in Storage, not yet
+  // attached — kept if a save fails partway so a retry doesn't re-upload).
+  _formPhotosHtml() {
+    const f = this._form;
+    const tiles = f.photos.map(x => x.kind === 'preparing'
+      ? `<div class="sr-ftile">Preparing…</div>`
+      : `<div class="sr-ftile"><img src="${esc(x.previewUrl ?? x.thumbUrl)}" alt="" />
+           <button data-act="unphoto" data-key="${esc(x.key)}" aria-label="Remove photo">✕</button></div>`).join('');
+    const room = POST_LIMITS.PHOTOS_MAX - f.photos.length;
+    return `${f.photos.length ? `<div class="sr-ftiles">${tiles}</div>` : ''}
+      ${room > 0 ? `<label class="sr-btn sr-ghost sr-addphoto" style="margin-top:${f.photos.length ? 8 : 0}px">+ Add photo${room > 1 ? 's' : ''}
+        <input id="sr-photoinput" type="file" accept="image/*" ${room > 1 ? 'multiple' : ''} /></label><span class="sr-drophint">or drag photos here</span>` : ''}`;
+  }
+
+  _renderFormPhotos() {
+    const box = this._root.querySelector('#sr-formphotos');
+    if (box && this._form) box.innerHTML = this._formPhotosHtml();
+  }
+
+  async _addFormPhotos(fileList) {
+    const form = this._form;
+    if (!form) return;
+    const errEl = this._root.querySelector('#sr-form-error');
+    errEl.textContent = '';
+    const room = POST_LIMITS.PHOTOS_MAX - form.photos.length;
+    const files = [...fileList].slice(0, room);
+    if (fileList.length > room) errEl.textContent = `Only ${POST_LIMITS.PHOTOS_MAX} photos fit in a post.`;
+    const items = files.map(() => ({ kind: 'preparing', key: `prep-${++this._photoSeq}` }));
+    form.photos.push(...items);
+    this._renderFormPhotos();
+    // One at a time: decoding several large camera photos at once can run a phone out of memory.
+    for (let i = 0; i < files.length; i++) {
+      let next = null;
+      try {
+        const prepared = await preparePhoto(files[i]);
+        next = { kind: 'ready', key: prepared.id, ...prepared };
+      } catch (e) {
+        if (this._form === form) errEl.textContent = e.message;
+      }
+      if (this._form !== form) { if (next) URL.revokeObjectURL(next.previewUrl); return; }
+      const at = form.photos.indexOf(items[i]);
+      if (at < 0) { if (next) URL.revokeObjectURL(next.previewUrl); continue; } // removed meanwhile
+      if (next) form.photos[at] = next; else form.photos.splice(at, 1);
+      this._renderFormPhotos();
+    }
+  }
+
+  _removeFormPhoto(key) {
+    const x = this._form.photos.find(p => p.key === key);
+    if (!x) return;
+    if (x.previewUrl) URL.revokeObjectURL(x.previewUrl);
+    this._form.photos = this._form.photos.filter(p => p !== x);
+    this._renderFormPhotos();
+  }
+
+  _releasePreviews() {
+    for (const x of this._form?.photos ?? []) if (x.previewUrl) URL.revokeObjectURL(x.previewUrl);
+  }
+
+  // ── Photo viewer ──────────────────────────────────────────────────────────
+  _openLightbox(photos, i) {
+    this._lightbox = { photos, i };
+    const lb = document.createElement('div');
+    lb.className = 'sr-lightbox';
+    lb.id = 'sr-lightbox';
+    this._el.appendChild(lb);
+    let x0 = null;
+    lb.addEventListener('touchstart', e => { x0 = e.touches[0].clientX; }, { passive: true });
+    lb.addEventListener('touchend', e => {
+      if (x0 === null) return;
+      const dx = e.changedTouches[0].clientX - x0;
+      x0 = null;
+      if (Math.abs(dx) > 50) this._stepLightbox(dx < 0 ? 1 : -1);
+    });
+    this._drawLightbox();
+  }
+
+  _drawLightbox() {
+    const lb = this._el.querySelector('#sr-lightbox');
+    const { photos, i } = this._lightbox;
+    const many = photos.length > 1;
+    lb.innerHTML = `<img src="${esc(photos[i].url)}" alt="" />
+      <button class="sr-lb-btn" data-act="lb-close" aria-label="Close" style="top:calc(10px + env(safe-area-inset-top));right:10px">✕</button>
+      ${many ? `<button class="sr-lb-btn" data-act="lb-prev" aria-label="Previous photo" style="left:8px;top:50%;transform:translateY(-50%)">‹</button>
+        <button class="sr-lb-btn" data-act="lb-next" aria-label="Next photo" style="right:8px;top:50%;transform:translateY(-50%)">›</button>
+        <div class="sr-lb-count">${i + 1} / ${photos.length}</div>` : ''}`;
+  }
+
+  _stepLightbox(d) {
+    const n = this._lightbox.photos.length;
+    this._lightbox.i = (this._lightbox.i + d + n) % n;
+    this._drawLightbox();
+  }
+
+  _closeLightbox() {
+    this._el.querySelector('#sr-lightbox')?.remove();
+    this._lightbox = null;
+  }
+
   async _saveForm() {
     // A tag typed but not added yet still counts.
     const pending = this._root.querySelector('#sr-taginput')?.value;
@@ -496,19 +699,50 @@ export default class StoreRoomScene extends Phaser.Scene {
     const errEl = this._root.querySelector('#sr-form-error');
     if (!values.title.trim()) { errEl.textContent = 'Please give your post a title.'; this._root.querySelector('#sr-title').focus(); return; }
 
+    const form = this._form;
+    if (form.photos.some(x => x.kind === 'preparing')) { errEl.textContent = 'Wait a moment, photos are still being prepared.'; return; }
+
     const btn = this._root.querySelector('#sr-save');
     btn.disabled = true; btn.textContent = 'Saving…'; this._busy = true;
     try {
-      const id = this._form.id;
-      const { post } = await this._api('POST', id ? `/api/store-room/posts/${encodeURIComponent(id)}` : '/api/store-room/posts', values);
+      // 1. The text. A new post is created first so its photos have a folder;
+      //    from then on the form edits it, so a retry never makes a duplicate.
+      let post;
+      if (form.id) {
+        ({ post } = await this._api('POST', `/api/store-room/posts/${encodeURIComponent(form.id)}`, values));
+      } else {
+        ({ post } = await this._api('POST', '/api/store-room/posts', values));
+        form.id = post.id;
+        form.createdNow = true;
+      }
       this._replacePost(post);
+
+      // 2. Photos, if they changed: upload new ones, then attach the list.
+      const want = form.photos.map(x => x.key);
+      if (JSON.stringify(want) !== JSON.stringify((post.photos ?? []).map(x => x.id))) {
+        const pending = form.photos.filter(x => x.kind === 'ready');
+        for (let i = 0; i < pending.length; i++) {
+          btn.textContent = `Uploading ${i + 1} of ${pending.length}…`;
+          const up = await uploadPhoto(this._self.uid, post.id, pending[i]);
+          Object.assign(pending[i], { kind: 'uploaded', ...up });
+        }
+        btn.textContent = 'Saving…';
+        const photos = form.photos.map(({ id, ext, w, h, url, thumbUrl }) => ({ id, ext, w, h, url, thumbUrl }));
+        ({ post } = await this._api('POST', `/api/store-room/posts/${encodeURIComponent(post.id)}/photos`,
+          { photos, fromCreate: Boolean(form.createdNow) }));
+        this._replacePost(post);
+      }
+
+      this._releasePreviews();
       this._form = null;
       this._busy = false;
       this._show({ name: 'post', id: post.id });
     } catch (e) {
       this._busy = false;
       btn.disabled = false; btn.textContent = 'Save';
-      errEl.textContent = e.message;
+      errEl.textContent = form.createdNow
+        ? `Your post was saved, but: ${e.message} Press Save to try again.`
+        : e.message;
     }
   }
 
@@ -524,8 +758,14 @@ export default class StoreRoomScene extends Phaser.Scene {
       case 'edit': this._openForm(this._post(d.id)); break;
       case 'save': this._saveForm(); break;
       case 'tag': this._filters.tag = d.tag || null; this._renderList(); break;
+      case 'photosfilter': this._filters.photos = !this._filters.photos; this._renderList(); break;
+      case 'unphoto': this._removeFormPhoto(d.key); break;
+      case 'viewphoto': this._openLightbox(this._post(id)?.photos ?? [], Number(d.i)); break;
+      case 'lb-close': this._closeLightbox(); break;
+      case 'lb-prev': this._stepLightbox(-1); break;
+      case 'lb-next': this._stepLightbox(1); break;
       case 'clear':
-        this._filters = { q: '', tag: null, from: '', to: '' };
+        this._filters = { q: '', tag: null, photos: false, from: '', to: '' };
         this._render();
         break;
       case 'addtag': this._addFormTag(this._root.querySelector('#sr-taginput')?.value); break;

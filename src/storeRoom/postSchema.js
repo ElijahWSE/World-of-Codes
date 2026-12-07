@@ -17,6 +17,8 @@ export const POST_LIMITS = {
   TAG_MAX:         24,
   REFLECTION_MAX:  2000,
   REFLECTIONS_MAX: 200,
+  PHOTOS_MAX:        4,   // per post (M2)
+  PLAYER_PHOTOS_MAX: 200, // per player, across all posts (M2)
 };
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
