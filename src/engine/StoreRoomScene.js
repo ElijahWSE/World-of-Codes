@@ -21,10 +21,15 @@
 // Views: 'list' (search, tag/photo/date filters, post cards), 'post' (one
 // post, its photos and reflections), 'form' (create / edit). Photos (M2) are
 // compressed and uploaded by src/storeRoom/photos.js; a full-screen viewer
-// opens over any view. Game mode arrives in M3.
+// opens over any view.
+//
+// Game mode (M3, StoreRoomGameScene) shows the same posts inside objects in
+// a room. Its button here is hidden on touch-only devices until the M5
+// phone pass. Game mode opens a post here with `openPostId` and
+// `returnTo: 'game'`, so leaving that post goes back to the room.
 import Phaser from 'phaser';
-import { apiUrl } from './serverUrl.js';
-import { getFreshIdToken } from '../auth/session.js';
+import { storeRoomApi } from '../storeRoom/api.js';
+import { PRESET_BY_KEY } from '../storeRoom/presets.js';
 import { POST_LIMITS, cleanTag } from '../storeRoom/postSchema.js';
 import { preparePhoto, uploadPhoto } from '../storeRoom/photos.js';
 
@@ -132,6 +137,8 @@ const STYLE = `
 #${OVERLAY_ID} .sr-ftile img{width:100%;height:100%;object-fit:cover}
 #${OVERLAY_ID} .sr-ftile button{position:absolute;top:4px;right:4px;width:32px;height:32px;border-radius:50%;border:none;
   background:rgba(45,48,71,0.78);color:#fff;font-size:15px;cursor:pointer;line-height:1}
+#${OVERLAY_ID} .sr-gamebtn{display:none}
+@media (hover:hover) and (pointer:fine){#${OVERLAY_ID} .sr-gamebtn{display:inline-flex}}
 #${OVERLAY_ID} .sr-drophint{display:none;color:#6E7191;font-size:14px;margin-left:10px}
 @media (hover:hover) and (pointer:fine){#${OVERLAY_ID} .sr-drophint{display:inline}}
 #${OVERLAY_ID} .sr-dropping #sr-formphotos{outline:3px dashed #2EC4B6;outline-offset:6px;border-radius:12px;background:rgba(46,196,182,0.08)}
@@ -158,10 +165,12 @@ export default class StoreRoomScene extends Phaser.Scene {
     this._self = data?.self ?? {};
     this._profileData = data?.profileData ?? { self: this._self, targetUid: this._self.uid, entryMode: 'landing' };
     this._posts = [];
+    this._objects = [];         // game-mode objects (M3), to name where a post sits
+    this._returnTo = data?.returnTo === 'game' ? 'game' : null;
     this._loaded = false;
     this._loadError = '';
-    this._view = { name: 'list' };
-    this._filters = { q: '', tag: null, photos: false, from: '', to: '' };
+    this._view = data?.openPostId ? { name: 'post', id: data.openPostId } : { name: 'list' };
+    this._filters = { q: '', tag: null, photos: false, unplaced: false, from: '', to: '' };
     this._listScroll = 0;
     this._form = null;          // { id|null, initial, tags[] } while the form is open
     this._editingReflection = null;
@@ -204,30 +213,22 @@ export default class StoreRoomScene extends Phaser.Scene {
   }
 
   // ── Server ────────────────────────────────────────────────────────────────
-  async _api(method, path, body) {
-    const token = await getFreshIdToken();
-    if (!token) throw new Error('You are signed out. Please sign in again.');
-    const res = await fetch(apiUrl(path), {
-      method,
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: body ? JSON.stringify(body) : undefined,
-    });
-    let data = {};
-    try { data = await res.json(); } catch { /* non-JSON error page */ }
-    if (!res.ok) throw new Error(data.error ?? `Something went wrong (${res.status}).`);
-    return data;
+  _api(method, path, body) {
+    return storeRoomApi(method, path, body);
   }
 
   async _load() {
     try {
-      const { posts } = await this._api('GET', '/api/store-room');
+      const { posts, objects } = await this._api('GET', '/api/store-room');
       this._posts = posts;
+      this._objects = objects ?? [];
       this._loadError = '';
     } catch (e) {
       this._loadError = e.message;
     }
     this._loaded = true;
-    if (this._view.name === 'list') this._render();
+    // A post opened from game mode renders once its data is here.
+    if (this._view.name === 'list' || this._view.name === 'post') this._render();
   }
 
   _replacePost(post) {
@@ -237,6 +238,16 @@ export default class StoreRoomScene extends Phaser.Scene {
 
   _post(id) { return this._posts.find(p => p.id === id); }
 
+  // The name of the game-mode object a post sits in, or ''.
+  _objectName(objectId) {
+    const o = objectId && this._objects.find(x => x.id === objectId);
+    return o ? (o.label || PRESET_BY_KEY[o.preset]?.name || 'an object') : '';
+  }
+
+  _toGame() {
+    this.scene.start('StoreRoomGameScene', { self: this._self, profileData: this._profileData });
+  }
+
   _allTags() {
     const counts = new Map();
     for (const p of this._posts) for (const t of p.tags ?? []) counts.set(t, (counts.get(t) ?? 0) + 1);
@@ -244,11 +255,12 @@ export default class StoreRoomScene extends Phaser.Scene {
   }
 
   _filtered() {
-    const { q, tag, photos, from, to } = this._filters;
+    const { q, tag, photos, unplaced, from, to } = this._filters;
     const words = q.toLowerCase().split(/\s+/).filter(Boolean);
     return sortPosts(this._posts).filter(p => {
       if (tag && !(p.tags ?? []).includes(tag)) return false;
       if (photos && !(p.photos ?? []).length) return false;
+      if (unplaced && this._objectName(p.objectId)) return false;
       if (from && (p.happenedOn ?? '') < from) return false;
       if (to && (p.happenedOn ?? '') > to) return false;
       if (!words.length) return true;
@@ -277,7 +289,8 @@ export default class StoreRoomScene extends Phaser.Scene {
       this._form = null;
       this._show(v.id ? { name: 'post', id: v.id } : { name: 'list' });
     } else if (v.name === 'post') {
-      this._show({ name: 'list' });
+      if (this._returnTo === 'game') this._toGame();
+      else this._show({ name: 'list' });
     } else {
       this.scene.start('ProfileScene', this._profileData);
     }
@@ -339,7 +352,8 @@ export default class StoreRoomScene extends Phaser.Scene {
 
   _render() {
     const v = this._view;
-    if (v.name === 'post' && this._post(v.id)) this._root.innerHTML = this._postHtml(this._post(v.id));
+    if (v.name === 'post' && !this._loaded) this._root.innerHTML = '<p class="sr-empty">Loading…</p>';
+    else if (v.name === 'post' && this._post(v.id)) this._root.innerHTML = this._postHtml(this._post(v.id));
     else if (v.name === 'form') this._root.innerHTML = this._formHtml();
     else { this._view = { name: 'list' }; this._root.innerHTML = this._listShellHtml(); this._renderList(); }
     this._wireInputs();
@@ -355,6 +369,7 @@ export default class StoreRoomScene extends Phaser.Scene {
         <div class="sr-row">
           <button class="sr-btn sr-ghost" data-act="back" aria-label="Back to profile">‹ Profile</button>
           <h1 class="sr-grow">My Store Room</h1>
+          <button class="sr-btn sr-ghost sr-gamebtn" data-act="game">Game mode</button>
           <button class="sr-btn sr-primary" data-act="new">+ New</button>
         </div>
         <div style="margin-top:10px"><input id="sr-search" type="search" placeholder="Search your posts" value="${esc(f.q)}" autocomplete="off" /></div>
@@ -373,11 +388,13 @@ export default class StoreRoomScene extends Phaser.Scene {
   _renderList() {
     const tags = this._allTags();
     const anyPhotos = this._posts.some(p => (p.photos ?? []).length);
+    const anyPlaced = this._posts.some(p => this._objectName(p.objectId));
     const chips = this._root.querySelector('#sr-tagchips');
-    chips.className = tags.length || anyPhotos ? 'sr-chips' : '';
-    chips.innerHTML = tags.length || anyPhotos
+    chips.className = tags.length || anyPhotos || anyPlaced ? 'sr-chips' : '';
+    chips.innerHTML = tags.length || anyPhotos || anyPlaced
       ? [`<button class="sr-chip ${this._filters.tag ? '' : 'on'}" data-act="tag" data-tag="">All</button>`,
          anyPhotos ? `<button class="sr-chip ${this._filters.photos ? 'on' : ''}" data-act="photosfilter">With photos</button>` : '',
+         anyPlaced || this._filters.unplaced ? `<button class="sr-chip ${this._filters.unplaced ? 'on' : ''}" data-act="unplacedfilter">Not in an object</button>` : '',
          ...tags.map(t => `<button class="sr-chip ${this._filters.tag === t ? 'on' : ''}" data-act="tag" data-tag="${esc(t)}">${esc(t)}</button>`)].join('')
       : '';
 
@@ -395,7 +412,7 @@ export default class StoreRoomScene extends Phaser.Scene {
       return;
     }
     const list = this._filtered();
-    const filtering = this._filters.q || this._filters.tag || this._filters.photos || this._filters.from || this._filters.to;
+    const filtering = this._filters.q || this._filters.tag || this._filters.photos || this._filters.unplaced || this._filters.from || this._filters.to;
     const count = filtering
       ? `${list.length} of ${this._posts.length} post${this._posts.length === 1 ? '' : 's'} match`
       : `${this._posts.length} post${this._posts.length === 1 ? '' : 's'}`;
@@ -448,7 +465,7 @@ export default class StoreRoomScene extends Phaser.Scene {
     return `
       <div class="sr-top">
         <div class="sr-row">
-          <button class="sr-btn sr-ghost" data-act="back">‹ All posts</button>
+          <button class="sr-btn sr-ghost" data-act="back">${this._returnTo === 'game' ? '‹ Back to room' : '‹ All posts'}</button>
           <span class="sr-grow"></span>
           <button class="sr-btn sr-ghost" data-act="edit" data-id="${esc(p.id)}">Edit</button>
           <button class="sr-btn sr-danger" data-act="delete" data-id="${esc(p.id)}">Delete</button>
@@ -457,6 +474,7 @@ export default class StoreRoomScene extends Phaser.Scene {
       <article class="sr-post">
         <h2>${esc(p.title)}</h2>
         ${where ? `<div class="sr-meta">Happened ${where}</div>` : ''}
+        ${this._objectName(p.objectId) ? `<div class="sr-meta">Kept in: ${esc(this._objectName(p.objectId))}</div>` : ''}
         ${(p.tags ?? []).length ? `<div>${p.tags.map(t => `<span class="sr-tag">${esc(t)}</span>`).join('')}</div>` : ''}
         ${this._postPhotosHtml(p)}
         ${p.body ? `<div class="sr-body">${esc(p.body)}</div>` : '<div style="height:8px"></div>'}
@@ -759,13 +777,15 @@ export default class StoreRoomScene extends Phaser.Scene {
       case 'save': this._saveForm(); break;
       case 'tag': this._filters.tag = d.tag || null; this._renderList(); break;
       case 'photosfilter': this._filters.photos = !this._filters.photos; this._renderList(); break;
+      case 'unplacedfilter': this._filters.unplaced = !this._filters.unplaced; this._renderList(); break;
+      case 'game': this._toGame(); break;
       case 'unphoto': this._removeFormPhoto(d.key); break;
       case 'viewphoto': this._openLightbox(this._post(id)?.photos ?? [], Number(d.i)); break;
       case 'lb-close': this._closeLightbox(); break;
       case 'lb-prev': this._stepLightbox(-1); break;
       case 'lb-next': this._stepLightbox(1); break;
       case 'clear':
-        this._filters = { q: '', tag: null, photos: false, from: '', to: '' };
+        this._filters = { q: '', tag: null, photos: false, unplaced: false, from: '', to: '' };
         this._render();
         break;
       case 'addtag': this._addFormTag(this._root.querySelector('#sr-taginput')?.value); break;
@@ -777,7 +797,7 @@ export default class StoreRoomScene extends Phaser.Scene {
         await this._run(async () => {
           await this._api('POST', `/api/store-room/posts/${encodeURIComponent(d.id)}/delete`);
           this._posts = this._posts.filter(p => p.id !== d.id);
-          this._show({ name: 'list' });
+          if (this._returnTo === 'game') this._toGame(); else this._show({ name: 'list' });
         }, null);
         break;
       }
