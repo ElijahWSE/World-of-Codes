@@ -74,6 +74,12 @@ admin.initializeApp({
 });
 const db = admin.firestore();
 
+// Store Room photos (M2) live in Firebase Storage, in Singapore
+// (asia-southeast1). Browsers upload directly (storage.rules); the server
+// only verifies, attaches and deletes.
+const STORAGE_BUCKET = process.env.FIREBASE_STORAGE_BUCKET || 'impactground.firebasestorage.app';
+const photoBucket = admin.storage().bucket(STORAGE_BUCKET);
+
 // ── 20 Portal Slot Positions ──────────────────────────────────────────────────
 // These positions are scattered across the 1600×1200 world, avoiding the player
 // spawn area (~800,600) and the notice board (800,750).
@@ -899,12 +905,102 @@ const gameServer = new Server({
       const uid = await storeRoomUid(req, res);
       if (!uid) return;
       try {
-        // M2: also delete the post's photos from Storage.
         await storePosts(uid).doc(req.params.id).delete();
+        await photoBucket.deleteFiles({ prefix: `storeRooms/${uid}/${req.params.id}/` })
+          .catch(e => console.error('[StoreRoom] photo cleanup failed:', e.message));
         res.json({ ok: true });
       } catch (e) {
         console.error('[StoreRoom] delete failed:', e);
         res.status(500).json({ error: 'Could not delete the post.' });
+      }
+    });
+
+    // ── Store Room photos (M2) ──────────────────────────────────────────────
+    // The browser uploads compressed photos to Storage itself, then sends the
+    // post's complete photo list here. Each new photo is checked against the
+    // bucket (it exists in this player's folder for this post, is a small
+    // image, and its URLs point at exactly that file) before being attached;
+    // anything in the post's folder that's no longer listed is deleted.
+    const PHOTO_ID_RE = /^[A-Za-z0-9-]{8,40}$/;
+    const photoPaths = (uid, postId, p) => {
+      const base = `storeRooms/${uid}/${postId}/${p.id}`;
+      return { full: `${base}.${p.ext}`, thumb: `${base}_thumb.${p.ext}` };
+    };
+    const isDownloadUrl = (url, path) => typeof url === 'string' &&
+      url.startsWith(`https://firebasestorage.googleapis.com/v0/b/${STORAGE_BUCKET}/o/${encodeURIComponent(path)}?alt=media&token=`) &&
+      /token=[0-9a-f-]{36}$/.test(url);
+
+    async function checkStoredPhoto(path) {
+      try {
+        const [m] = await photoBucket.file(path).getMetadata();
+        return Number(m.size) < 400 * 1024 && /^image\/(webp|jpeg)$/.test(m.contentType ?? '');
+      } catch {
+        return false;
+      }
+    }
+
+    app.post('/api/store-room/posts/:id/photos', async (req, res) => {
+      const uid = await storeRoomUid(req, res);
+      if (!uid) return;
+      const postId = req.params.id;
+      const raw = Array.isArray(req.body?.photos) ? req.body.photos : null;
+      if (!raw) return res.status(400).json({ error: 'photos must be a list' });
+      if (raw.length > POST_LIMITS.PHOTOS_MAX)
+        return res.status(400).json({ error: `A post can have at most ${POST_LIMITS.PHOTOS_MAX} photos.` });
+
+      const photos = [];
+      for (const p of raw) {
+        const clean = {
+          id: String(p?.id ?? ''), ext: p?.ext === 'jpg' ? 'jpg' : p?.ext === 'webp' ? 'webp' : null,
+          w: Math.round(Number(p?.w)), h: Math.round(Number(p?.h)),
+          url: p?.url, thumbUrl: p?.thumbUrl,
+        };
+        const paths = clean.ext && photoPaths(uid, postId, clean);
+        if (!PHOTO_ID_RE.test(clean.id) || !clean.ext || photos.some(x => x.id === clean.id) ||
+            !(clean.w > 0 && clean.w <= 4096 && clean.h > 0 && clean.h <= 4096) ||
+            !isDownloadUrl(clean.url, paths.full) || !isDownloadUrl(clean.thumbUrl, paths.thumb))
+          return res.status(400).json({ error: 'One of the photos is not valid. Please try adding it again.' });
+        photos.push(clean);
+      }
+
+      try {
+        const all = await storePosts(uid).get();
+        const current = all.docs.find(d => d.id === postId);
+        if (!current) return res.status(404).json({ error: 'Post not found' });
+        const before = current.data().photos ?? [];
+        const others = all.docs.filter(d => d.id !== postId)
+          .reduce((n, d) => n + (d.data().photos?.length ?? 0), 0);
+        const fresh = photos.filter(p => !before.some(b => b.id === p.id));
+        if (fresh.length && others + photos.length > POST_LIMITS.PLAYER_PHOTOS_MAX)
+          return res.status(400).json({ error: `Your Store Room can hold ${POST_LIMITS.PLAYER_PHOTOS_MAX} photos. Delete some to add more (you have ${others + before.length}).` });
+
+        for (const p of fresh) {
+          const { full, thumb } = photoPaths(uid, postId, p);
+          if (!(await checkStoredPhoto(full)) || !(await checkStoredPhoto(thumb)))
+            return res.status(400).json({ error: 'A photo did not finish uploading. Please try again.' });
+        }
+
+        const changed = JSON.stringify(before.map(b => b.id)) !== JSON.stringify(photos.map(p => p.id));
+        const result = await updateStorePost(uid, postId, post => {
+          if (!changed) return null;
+          // Attaching the first photos straight after creating the post is
+          // part of creating it, not an edit.
+          const partOfCreate = req.body?.fromCreate === true && !post.editedAt &&
+            !(post.photos?.length) && Date.now() - post.createdAt < 10 * 60 * 1000;
+          return partOfCreate ? { photos } : { photos, editedAt: Date.now() };
+        });
+        if (result.error) return sendStoreResult(res, result);
+
+        // Remove files in this post's folder that the post no longer lists
+        // (removed photos, abandoned uploads).
+        const keep = new Set(photos.flatMap(p => Object.values(photoPaths(uid, postId, p))));
+        const [files] = await photoBucket.getFiles({ prefix: `storeRooms/${uid}/${postId}/` });
+        await Promise.all(files.filter(f => !keep.has(f.name)).map(f => f.delete().catch(() => {})));
+
+        sendStoreResult(res, result);
+      } catch (e) {
+        console.error('[StoreRoom] photos failed:', e);
+        res.status(500).json({ error: 'Could not save the photos.' });
       }
     });
 

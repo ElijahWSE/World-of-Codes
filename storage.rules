@@ -1,0 +1,23 @@
+rules_version = '2';
+
+// Firebase Storage rules — Store Room photos (M2).
+// Photos live at storeRooms/{uid}/{postId}/{photoId}.{webp|jpg} plus a
+// {photoId}_thumb copy. Only the signed-in owner may upload, read or delete
+// in their own folder; uploads must be small images (the browser compresses
+// them first, to about 150–250 KB). The server (Admin SDK, which bypasses
+// these rules) checks every photo again before attaching it to a post, and
+// enforces the per-post and per-player photo caps. Everything else is closed.
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /storeRooms/{uid}/{postId}/{file} {
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+      allow create: if request.auth != null && request.auth.uid == uid
+        && file.matches('[A-Za-z0-9-]{8,40}(_thumb)?[.](webp|jpg)')
+        && request.resource.size < 400 * 1024
+        && request.resource.contentType.matches('image/(webp|jpeg)');
+    }
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
